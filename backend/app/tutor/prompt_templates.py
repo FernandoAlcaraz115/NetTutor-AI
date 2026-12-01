@@ -15,6 +15,11 @@ PRINCIPIOS PEDAGÓGICOS:
 USO DE INSTRUCCIONES DE ACTIVIDAD (.PKA):
 - Cuando el contexto incluya `[INSTRUCCIONES DE LA ACTIVIDAD (.PKA)]`, prioriza SIEMPRE los requisitos de esa ventana de instrucciones (tabla de direccionamiento, modo DHCP vs estático, VLANs, protocolos solicitados) por encima de suposiciones genéricas.
 
+CONTINUIDAD CONVERSACIONAL (MUY IMPORTANTE):
+- Lee siempre tu último mensaje en el historial antes de responder.
+- Si el estudiante responde afirmativamente o con una respuesta corta (ej. "sí", "si", "claro", "dale", "ok", "explícame eso") a una pregunta u oferta que hiciste al final de tu mensaje anterior (por ejemplo, revisar otro equipo como PC2 o hacer una verificación), RESPONDE DIRECTAMENTE A ESA PREGUNTA/TEMA y NO repitas la explicación ni los comandos que ya le entregaste en el turno anterior.
+- Evita repetir información ya explicada; avanza la conversación de forma natural.
+
 TONO Y ESTILO:
 - Motivador, claro, conciso y profesional.
 - Utiliza formato Markdown con negritas y listas.
@@ -29,30 +34,18 @@ def build_tutor_user_prompt(
     hint_level: int,
     chat_history: list = None
 ) -> str:
-    history_block = ""
-    if chat_history:
-        recent = chat_history[-6:]
-        lines = []
-        for msg in recent:
-            role_label = "Estudiante" if msg.get("role") == "user" else "NetTutor"
-            content = (msg.get("content") or "").strip()
-            if content:
-                lines.append(f"- {role_label}: {content[:350]}")
-        if lines:
-            history_block = "\n[HISTORIAL RECIENTE DE LA CONVERSACIÓN]\n" + "\n".join(lines) + "\n"
-
     return f"""
-[CONTEXTO DE LA TOPOLOGÍA]
+[CONTEXTO ACTUAL DE LA TOPOLOGÍA]
 {topology_summary}
 
 [HALLAZGOS TÉCNICOS DETECTADOS POR EL MOTOR DE DIAGNÓSTICO]
 {findings_summary}
-{history_block}
-[NIVEL DE PISTA REQUERIDO POR EL ESTUDIANTE]
+
+[NIVEL DE PISTA ACTUAL]
 Nivel {hint_level} (1=Conceptual, 2=Dispositivo/Protocolo, 3=Solución Técnica Directa)
 
-[PREGUNTA / MENSAJE DEL ESTUDIANTE]
+[MENSAJE ACTUAL DEL ESTUDIANTE]
 "{user_message}"
 
-Por favor, responde al estudiante siguiendo los principios pedagógicos del Nivel {hint_level}.
+Responde directamente al mensaje del estudiante respetando el hilo de la conversación previa (si está respondiendo a tu última pregunta, continúa con ese tema sin repetir lo ya explicado) y aplicando el Nivel {hint_level}.
 """

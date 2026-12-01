@@ -42,5 +42,5 @@ if frontend_path.exists():
     async def serve_index():
         index_file = frontend_path / "index.html"
         if index_file.exists():
-            return FileResponse(str(index_file))
+            return FileResponse(str(index_file), headers={"Cache-Control": "no-store"})
         return {"message": "NetTutorIA API activa. Frontend en construcción."}

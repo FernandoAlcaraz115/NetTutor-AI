@@ -1,0 +1,139 @@
+================================================================================
+              NetTutorIA — FUNCIONES Y CAPACIDADES DE LA PLATAFORMA
+       Laboratorio Inteligente de Redes y Tutor Socrático para Packet Tracer
+================================================================================
+
+1. INTERFAZ VISUAL ESTILO CISCO PACKET TRACER
+--------------------------------------------------------------------------------
+- Símbolos clásicos de dispositivos Cisco en SVG interactivo:
+  * Router: cilindro 3D azul Cisco con 4 flechas blancas cruzadas.
+  * Switch: caja isométrica azul Cisco con flechas opuestas y LEDs frontales.
+  * PC de escritorio: monitor con pantalla azul, pedestal y teclado.
+  * Servidor: torre vertical con bahías de discos y LEDs de estado.
+- Indicadores de estado de puerto (triángulos en los extremos de cada cable):
+  * Verde: interfaz encendida (Up) y sin conflictos.
+  * Ámbar: enlace activo pero con conflicto L2/L3 (ej. falta Trunk o VLAN).
+  * Rojo: interfaz apagada (administratively down) o enlace físico caído.
+- Cables diferenciados por tipo (cobre recto, cruzado punteado, serial rojo y
+  fibra naranja) detectados directamente desde el XML de Packet Tracer.
+- Navegación fluida del lienzo: arrastrar equipos (los enlaces y triángulos se
+  actualizan en tiempo real), zoom con rueda o botones, paneo con Shift+Arrastrar
+  y restablecimiento de vista.
+- Leyenda visual fija en el lienzo, modo Oscuro / Claro persistente y modal de
+  Guía Rápida ("?") con los 4 pasos de uso.
+- Inspector contextual al hacer clic en cualquier equipo: muestra interfaces,
+  IP/máscara, modo Access/Trunk/dot1Q, estado y acceso directo a ">_ Abrir CLI"
+  (en Routers/Switches) o ">_ Abrir CMD" (en PCs/Servidores).
+
+2. CARGA DE PRÁCTICAS .PKT, .PKA Y CONFIGURACIONES CISCO IOS
+--------------------------------------------------------------------------------
+- Decodificador binario integrado en Python puro (sin dependencias C externas):
+  * Desencripta archivos .pkt y .pka de Cisco Packet Tracer 7.3 / 8.x / 9.x
+    (XOR + Twofish-128 EAX/CTR + zlib) y versiones anteriores (5.x - 7.2).
+  * Descompresión segura con límite de memoria (50 MB) y límite de subida
+    (25 MB) con mensajes claros ante archivos corruptos o no soportados.
+  * Caché en memoria por archivo y fecha de modificación para recargas rápidas.
+- Soporte completo para actividades .PKA (Packet Tracer Activity):
+  * Aísla la red principal del estudiante sin mezclarla con la red solución del
+    Activity Wizard.
+  * Evita colisiones cuando hay dispositivos con nombres repetidos.
+  * Extrae, sanitiza y muestra el Cuadro de Instrucciones (.PKA) con pestañas
+    por página, tablas de direccionamiento y formato limpio, abriéndose
+    automáticamente al cargar una actividad y accesible con el botón
+    "Actividad (.PKA)".
+- Catálogo automático de prácticas en la carpeta "BANCO DE PRACTICAS" (.pkt y
+  .pka) + subida directa desde el navegador ("Cargar .PKT").
+- Importación directa de texto "show running-config" ("Importar Config")
+  preservando el ID y los enlaces existentes del dispositivo.
+- Detección automática del servicio IPC en vivo de Cisco Packet Tracer
+  (puerto 39000).
+
+3. MOTOR DE DIAGNÓSTICO DETERMINISTA (CAPA 1, 2, 3 Y REGLAS .PKA)
+--------------------------------------------------------------------------------
+- Capa 1 (Física / Estado de interfaces):
+  * Detecta interfaces conectadas apagadas ("administratively down").
+  * Detecta interfaces físicas padre apagadas que bloquean subinterfaces dot1Q.
+- Capa 2 (VLANs y Enlaces Troncales):
+  * Detecta falta de modo Trunk en enlaces Switch <-> Router-on-a-stick.
+  * Detecta desajustes Trunk vs Access entre Switches.
+  * Detecta incompatibilidad de Native VLAN (Native VLAN Mismatch).
+  * Detecta VLANs activas bloqueadas por "switchport trunk allowed vlan".
+- Capa 3 (Direccionamiento IP, Gateways, Enrutamiento y Servicios):
+  * Detección de direcciones IP duplicadas en toda la topología.
+  * Desajuste de subred en enlaces directos.
+  * Solapamiento de subredes IP entre distintas VLANs (VLSM).
+  * Validación de Default Gateway ausente, fuera de subred o inexistente en
+    los routers de la topología.
+  * Enrutamiento estático: next-hop apuntando a IP propia, next-hop inalcanzable
+    y detección de bucles de enrutamiento de dos saltos.
+  * OSPF y DHCP: detección de máscara Wildcard invertida (con cálculo automático
+    de la wildcard correcta), discrepancia de Área OSPF entre routers vecinos y
+    Default-Router fuera de subred en pools DHCP.
+- Evaluación basada en la ventana de instrucciones .PKA:
+  * Parsea tablas de direccionamiento HTML y texto de requisitos del .pka.
+  * Detecta si una PC debe obtener su IP por DHCP según la práctica (en lugar
+    de mostrar solo un aviso genérico de IP faltante) y distingue entre modo
+    Estático sin IP vs DHCP activado sin lease.
+  * Contrasta IP, Máscara y Default Gateway reales contra la tabla oficial de
+    la práctica y verifica protocolos solicitados (como OSPF).
+- Puntuación automática de consistencia (0% a 100%) con conteo de errores y
+  advertencias en tiempo real.
+
+4. TUTOR SOCRÁTICO CON INTELIGENCIA ARTIFICIAL (GEMINI REST) Y MODO OFFLINE
+--------------------------------------------------------------------------------
+- Retroalimentación pedagógica adaptativa en 3 niveles:
+  * Nivel 1 (Conceptual): pregunta reflexiva sobre el concepto de red.
+  * Nivel 2 (Clave): señala el equipo, interfaz o pestaña a revisar.
+  * Nivel 3 (Solución): explicación técnica completa y comandos exactos.
+- Conexión directa por HTTP REST con Google Gemini (modelo gemini-3-flash-preview
+  con fallback automático a gemini-3.1-flash-lite y timeout estricto de 18s).
+- Contexto técnico enriquecido: el tutor recibe todas las interfaces, IPs,
+  máscaras, estados, modos DHCP/Static, VLANs, subinterfaces dot1Q, rutas,
+  líneas clave de OSPF/DHCP del running-config y el texto completo del cuadro
+  de instrucciones .PKA.
+- Continuidad conversacional multi-turno real: recuerda el hilo del chat y
+  responde directamente a preguntas de seguimiento sin repetir explicaciones.
+- Renderizado enriquecido de Markdown en el chat (encabezados, viñetas,
+  separadores y bloques de código Cisco IOS).
+- Modo heurístico offline automático si no hay clave GEMINI_API_KEY configurada.
+
+5. SIMULADOR DE CONECTIVIDAD (ICMP PING)
+--------------------------------------------------------------------------------
+- Simulación salto a salto (hop-by-hop) entre cualquier par de equipos.
+- Soporta enrutamiento en dos tramos para escenarios Router-on-a-stick
+  (Origen -> Switch -> Router -> Switch -> Destino), validando Capa 1, VLANs,
+  Trunks, Allowed VLANs, Native VLAN, subinterfaces dot1Q y Default Gateways
+  tanto en origen (Echo Request) como en destino (Echo Reply).
+- Resaltado visual directo de la ruta recorrida sobre el lienzo SVG (verde si
+  conecta, rojo si falla) junto con el detalle paso a paso y la capa del fallo.
+
+6. CONSOLA INTERACTIVA EN VIVO: CLI CISCO IOS Y CMD PARA PCs/SERVIDORES
+--------------------------------------------------------------------------------
+- Sesiones de terminal independientes por dispositivo: cada Router, Switch, PC
+  o Servidor conserva su propia pantalla, modo activo e historial de flechas
+  (Arriba/Abajo) sin mezclar comandos entre equipos.
+- Limpieza automática de todas las consolas al cargar o subir una nueva práctica.
+- Emulador CLI Cisco IOS (Routers y Switches):
+  * Modos: user (>), priv (#), config (config)#, config-if (config-if)# y
+    config-vlan (config-vlan)#.
+  * Comandos: enable, conf t, exit, end, hostname, interface (con normalización
+    Fa/FastEthernet, Gi/GigabitEthernet y subinterfaces dot1Q), vlan/name,
+    ip address / no ip address, shutdown / no shutdown, switchport mode
+    trunk/access (incluye abreviaturas "sw mode trunk", "sw acc vlan"),
+    switchport trunk native/allowed vlan, encapsulation dot1Q, ip default-gateway,
+    ip route / no ip route, show running-config, show ip interface brief,
+    show vlan brief, wr, do show... y ayuda "?".
+- Emulador CMD / Command Prompt (PCs y Servidores):
+  * Prompt dedicado estilo Packet Tracer (ej. PC-1:\>).
+  * Comandos: ipconfig, ipconfig /all, ipconfig /release, ipconfig /renew
+    (activa DHCP y busca IP libre en pools DHCP de routers),
+    ipconfig <ip> <mask> [gateway], ping <ip|nombre>, tracert <ip|nombre>,
+    arp -a, hostname, help y cls/clear.
+- Recálculo en vivo: cualquier cambio hecho en CLI o CMD actualiza al instante
+  la topología visual, el inspector del equipo y el puntaje de consistencia.
+
+7. REPORTES DE EVALUACIÓN
+--------------------------------------------------------------------------------
+- Generador de Informe Formal Imprimible / PDF ("Exportar Reporte") con fecha,
+  nombre de la práctica, calificación, conteo de errores/advertencias y tabla
+  detallada de hallazgos con soluciones recomendadas.

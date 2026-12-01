@@ -11,11 +11,9 @@ class NetTutorApp {
     // Estado de inspección
     this.inspectedDeviceId = null;
 
-    // Estado CLI
-    this.currentCliMode = 'priv';
-    this.currentCliInterface = null;
-    this.cliHistory = [];
-    this.cliHistoryIndex = -1;
+    // Sesiones CLI independientes por dispositivo: deviceId -> { output, mode, currentInterface, history, historyIndex }
+    this.cliSessions = new Map();
+    this.activeCliDeviceId = null;
 
     // Elementos DOM
     this.svg = document.getElementById('topology-svg');
@@ -82,9 +80,7 @@ class NetTutorApp {
         const cliSelect = document.getElementById('select-cli-device');
         if (cliSelect) {
           cliSelect.value = this.inspectedDeviceId;
-          this.currentCliMode = 'priv';
-          this.currentCliInterface = null;
-          this.updateCliPrompt();
+          this.switchCliDevice(this.inspectedDeviceId);
         }
         const cliInput = document.getElementById('cli-input-command');
         if (cliInput) cliInput.focus();
@@ -209,30 +205,31 @@ class NetTutorApp {
       runPingBtn.addEventListener('click', () => this.handleRunPing());
     }
 
-    // Herramienta 2: CLI Interactiva en Vivo
+    // Herramienta 2: CLI Interactiva en Vivo (historial independiente por dispositivo)
     const cliInput = document.getElementById('cli-input-command');
     if (cliInput) {
       cliInput.addEventListener('keydown', (e) => {
+        const session = this.getOrCreateCliSession(this.activeCliDeviceId);
         if (e.key === 'Enter') {
           this.handleExecuteCliCommand();
         } else if (e.key === 'ArrowUp') {
           e.preventDefault();
-          if (this.cliHistory.length > 0) {
-            if (this.cliHistoryIndex === -1) {
-              this.cliHistoryIndex = this.cliHistory.length - 1;
-            } else if (this.cliHistoryIndex > 0) {
-              this.cliHistoryIndex--;
+          if (session && session.history.length > 0) {
+            if (session.historyIndex === -1) {
+              session.historyIndex = session.history.length - 1;
+            } else if (session.historyIndex > 0) {
+              session.historyIndex--;
             }
-            cliInput.value = this.cliHistory[this.cliHistoryIndex] || '';
+            cliInput.value = session.history[session.historyIndex] || '';
           }
         } else if (e.key === 'ArrowDown') {
           e.preventDefault();
-          if (this.cliHistory.length > 0 && this.cliHistoryIndex !== -1) {
-            if (this.cliHistoryIndex < this.cliHistory.length - 1) {
-              this.cliHistoryIndex++;
-              cliInput.value = this.cliHistory[this.cliHistoryIndex] || '';
+          if (session && session.history.length > 0 && session.historyIndex !== -1) {
+            if (session.historyIndex < session.history.length - 1) {
+              session.historyIndex++;
+              cliInput.value = session.history[session.historyIndex] || '';
             } else {
-              this.cliHistoryIndex = -1;
+              session.historyIndex = -1;
               cliInput.value = '';
             }
           }
@@ -242,10 +239,8 @@ class NetTutorApp {
 
     const cliDevSelect = document.getElementById('select-cli-device');
     if (cliDevSelect) {
-      cliDevSelect.addEventListener('change', () => {
-        this.currentCliMode = 'priv';
-        this.currentCliInterface = null;
-        this.updateCliPrompt();
+      cliDevSelect.addEventListener('change', (e) => {
+        this.switchCliDevice(e.target.value);
       });
     }
 
@@ -334,14 +329,69 @@ class NetTutorApp {
   resetLabUIState() {
     this.inspectedDeviceId = null;
     this.inspectPanel.classList.remove('active');
-    this.currentCliMode = 'priv';
-    this.currentCliInterface = null;
+    this.cliSessions.clear();
+    this.activeCliDeviceId = null;
+    const cliOutput = document.getElementById('cli-output');
+    if (cliOutput) cliOutput.textContent = '';
+    const cliInput = document.getElementById('cli-input-command');
+    if (cliInput) cliInput.value = '';
     this.tutorChat.resetContext();
     const resBox = document.getElementById('ping-results-box');
     if (resBox) {
       resBox.style.display = 'none';
       resBox.innerHTML = '';
     }
+  }
+
+  getCliBanner(dev) {
+    const devName = dev ? dev.name : 'Device';
+    if (dev && (dev.type === 'pc' || dev.type === 'server')) {
+      return (
+        `Cisco Packet Tracer PC Command Line 1.0\n` +
+        `Consola CMD activa: ${devName} (${dev.type.toUpperCase()})\n` +
+        `Comandos: 'ipconfig', 'ipconfig /all', 'ipconfig /renew', 'ipconfig <ip> <mask> [gw]', 'ping <ip>', 'tracert <ip>', 'help'.`
+      );
+    }
+    const isRouter = dev && dev.type === 'router';
+    const header = isRouter
+      ? `Cisco IOS Software, C2900 Software (C2900-UNIVERSALK9-M), Version 15.1(4)M4`
+      : `Cisco IOS Software, C2960 Software (C2960-LANBASEK9-M), Version 15.0(2)SE4`;
+    return (
+      `${header}\n` +
+      `Consola activa: ${devName} (${dev ? dev.type.toUpperCase() : 'IOS'})\n` +
+      `Escribe '?' para ver comandos disponibles o 'clear' para limpiar esta consola.`
+    );
+  }
+
+  getOrCreateCliSession(devId) {
+    if (!devId) return null;
+    if (!this.cliSessions.has(devId)) {
+      const dev = this.currentTopology ? this.currentTopology.devices.find(d => d.id === devId) : null;
+      const isHost = dev && (dev.type === 'pc' || dev.type === 'server');
+      this.cliSessions.set(devId, {
+        output: this.getCliBanner(dev),
+        mode: isHost ? 'cmd' : 'priv',
+        currentInterface: null,
+        history: [],
+        historyIndex: -1
+      });
+    }
+    return this.cliSessions.get(devId);
+  }
+
+  switchCliDevice(devId) {
+    this.activeCliDeviceId = devId;
+    const session = this.getOrCreateCliSession(devId);
+    const cliOutput = document.getElementById('cli-output');
+    const cliInput = document.getElementById('cli-input-command');
+    if (cliOutput) {
+      cliOutput.textContent = session ? session.output : '';
+      cliOutput.scrollTop = cliOutput.scrollHeight;
+    }
+    if (cliInput) {
+      cliInput.value = '';
+    }
+    this.updateCliPrompt();
   }
 
   updateActivityButton(autoOpen = false) {
@@ -432,30 +482,50 @@ class NetTutorApp {
 
     if (cliSelect) {
       cliSelect.innerHTML = '';
-      const ciscoDevices = this.currentTopology.devices.filter(d => d.type === 'switch' || d.type === 'router');
-      (ciscoDevices.length ? ciscoDevices : this.currentTopology.devices).forEach(d => {
+      // Mostrar primero Routers/Switches (CLI IOS) y luego PCs/Servidores (CMD)
+      const orderedDevices = [
+        ...this.currentTopology.devices.filter(d => d.type === 'router' || d.type === 'switch'),
+        ...this.currentTopology.devices.filter(d => d.type === 'pc' || d.type === 'server'),
+      ];
+      orderedDevices.forEach(d => {
         const opt = document.createElement('option');
         opt.value = d.id;
-        opt.textContent = `${d.name} (${d.type.toUpperCase()})`;
+        const shellTag = (d.type === 'pc' || d.type === 'server') ? `${d.type.toUpperCase()} - CMD` : `${d.type.toUpperCase()} - CLI`;
+        opt.textContent = `${d.name} (${shellTag})`;
         cliSelect.appendChild(opt);
       });
-      this.updateCliPrompt();
+      if (cliSelect.value) {
+        this.switchCliDevice(cliSelect.value);
+      } else {
+        this.updateCliPrompt();
+      }
     }
   }
 
   updateCliPrompt() {
     const cliSelect = document.getElementById('select-cli-device');
     const promptEl = document.getElementById('cli-prompt');
+    const cliInput = document.getElementById('cli-input-command');
     if (!cliSelect || !promptEl) return;
     const devId = cliSelect.value || 'Device';
     const dev = this.currentTopology ? this.currentTopology.devices.find(d => d.id === devId) : null;
     const name = dev ? dev.name : devId;
+    const isHost = dev && (dev.type === 'pc' || dev.type === 'server');
+    const session = this.getOrCreateCliSession(devId);
+    const mode = session ? session.mode : (isHost ? 'cmd' : 'priv');
 
-    if (this.currentCliMode === 'user') promptEl.textContent = `${name}>`;
-    else if (this.currentCliMode === 'priv') promptEl.textContent = `${name}#`;
-    else if (this.currentCliMode === 'config') promptEl.textContent = `${name}(config)#`;
-    else if (this.currentCliMode === 'config-if') promptEl.textContent = `${name}(config-if)#`;
-    else promptEl.textContent = `${name}#`;
+    if (isHost || mode === 'cmd') {
+      promptEl.textContent = `${name}:\\>`;
+      if (cliInput) cliInput.placeholder = 'Escribe comando CMD (ej. ipconfig, ping, tracert)...';
+    } else {
+      if (cliInput) cliInput.placeholder = 'Escribe comando Cisco IOS...';
+      if (mode === 'user') promptEl.textContent = `${name}>`;
+      else if (mode === 'priv') promptEl.textContent = `${name}#`;
+      else if (mode === 'config') promptEl.textContent = `${name}(config)#`;
+      else if (mode === 'config-if') promptEl.textContent = `${name}(config-if)#`;
+      else if (mode === 'config-vlan') promptEl.textContent = `${name}(config-vlan)#`;
+      else promptEl.textContent = `${name}#`;
+    }
   }
 
   async handleRunPing() {
@@ -509,40 +579,49 @@ class NetTutorApp {
     const devId = cliSelect.value;
     if (!devId) return;
 
+    const session = this.getOrCreateCliSession(devId);
+    this.activeCliDeviceId = devId;
+
     if (cmd) {
-      this.cliHistory.push(cmd);
-      this.cliHistoryIndex = -1;
+      session.history.push(cmd);
+      session.historyIndex = -1;
     }
 
     const currentPromptText = promptEl.textContent;
     cliInput.value = '';
 
-    // Manejo de limpieza de terminal en el cliente
+    // Manejo de limpieza de terminal solo para el dispositivo actual
     if (cmd.toLowerCase() === 'clear' || cmd.toLowerCase() === 'cls') {
+      session.output = '';
       cliOutput.textContent = '';
       return;
     }
 
-    // Escribir comando en el log
-    cliOutput.textContent += `\n${currentPromptText} ${cmd}`;
+    // Escribir comando en la sesión de este dispositivo
+    session.output += (session.output ? '\n' : '') + `${currentPromptText} ${cmd}`;
+    cliOutput.textContent = session.output;
 
     try {
       const res = await ApiClient.executeCliCommand(
         devId,
         cmd,
-        this.currentCliMode,
-        this.currentCliInterface
+        session.mode,
+        session.currentInterface
       );
 
       if (res.output) {
-        cliOutput.textContent += `\n${res.output}`;
+        session.output += `\n${res.output}`;
       }
 
-      this.currentCliMode = res.new_mode;
-      this.currentCliInterface = res.current_interface;
-      promptEl.textContent = res.prompt;
+      session.mode = res.new_mode;
+      session.currentInterface = res.current_interface;
 
-      cliOutput.scrollTop = cliOutput.scrollHeight;
+      // Actualizar vista solo si seguimos viendo este mismo dispositivo
+      if (cliSelect.value === devId) {
+        cliOutput.textContent = session.output;
+        promptEl.textContent = res.prompt;
+        cliOutput.scrollTop = cliOutput.scrollHeight;
+      }
 
       // Si la configuración cambió, recargar topología fresca y recalcular diagnósticos en vivo
       if (res.configuration_changed) {
@@ -554,7 +633,11 @@ class NetTutorApp {
         }
       }
     } catch (e) {
-      cliOutput.textContent += `\n% Error: ${e.message}`;
+      session.output += `\n% Error: ${e.message}`;
+      if (cliSelect.value === devId) {
+        cliOutput.textContent = session.output;
+        cliOutput.scrollTop = cliOutput.scrollHeight;
+      }
     }
   }
 
@@ -671,8 +754,10 @@ class NetTutorApp {
     this.inspectedDeviceId = dev.id;
     const inspectCliBtn = document.getElementById('btn-inspect-open-cli');
     if (inspectCliBtn) {
-      const isCisco = dev.type === 'router' || dev.type === 'switch';
-      inspectCliBtn.style.display = isCisco ? 'inline-flex' : 'none';
+      const isHost = dev.type === 'pc' || dev.type === 'server';
+      inspectCliBtn.textContent = isHost ? '>_ Abrir CMD' : '>_ Abrir CLI';
+      inspectCliBtn.title = isHost ? 'Abrir Command Prompt (CMD) de esta PC/Servidor' : 'Abrir consola CLI Cisco IOS de este equipo';
+      inspectCliBtn.style.display = 'inline-flex';
     }
     this.inspectTitle.innerHTML = `<span>${this.escapeHtml(dev.name)}</span> <span class="inspect-title-badge">${dev.type.toUpperCase()}</span>`;
     this.inspectTbody.innerHTML = '';

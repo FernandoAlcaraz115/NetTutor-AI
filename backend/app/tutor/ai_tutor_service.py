@@ -1,33 +1,115 @@
-import warnings
+import json
+import urllib.error
+import urllib.request
 from typing import List, Dict, Optional
 
-# Silenciar advertencia de descontinuación de la librería legacy
-warnings.filterwarnings("ignore", category=FutureWarning, module="google.generativeai")
-import google.generativeai as genai
 from app.core.config import settings
 from app.core.models import (
     Topology, DiagnosticReport, TutorChatRequest, TutorChatResponse, DiagnosticFinding
 )
 from app.tutor.prompt_templates import SYSTEM_SOCRATIC_TUTOR_PROMPT, build_tutor_user_prompt
 
+
 class AITutorService:
+    # Timeout estricto por intento REST para evitar que el chat se quede colgado
+    REQUEST_TIMEOUT_SECONDS = 18
+    FALLBACK_MODELS = ("gemini-3-flash-preview", "gemini-3.1-flash-lite")
+
     def __init__(self):
-        self.api_key = settings.GEMINI_API_KEY
-        self.has_gemini = bool(self.api_key and len(self.api_key.strip()) > 10)
+        self.api_key = (settings.GEMINI_API_KEY or "").strip()
+        self.model_name = (settings.GEMINI_MODEL or "gemini-3-flash-preview").strip()
+        self.has_gemini = len(self.api_key) > 10
         if self.has_gemini:
-            try:
-                model_name = settings.GEMINI_MODEL or "gemini-2.5-flash"
-                genai.configure(api_key=self.api_key)
-                self.model = genai.GenerativeModel(
-                    model_name=model_name,
-                    system_instruction=SYSTEM_SOCRATIC_TUTOR_PROMPT
-                )
-                print(f"[AITutorService] Gemini IA activo con modelo '{model_name}'.")
-            except Exception as e:
-                print(f"[AITutorService] Advertencia configurando Gemini: {e}")
-                self.has_gemini = False
+            print(f"[AITutorService] Gemini IA (REST) activo con modelo '{self.model_name}'.")
         else:
             print("[AITutorService] Sin GEMINI_API_KEY válida: usando modo heurístico offline.")
+
+    def _call_gemini_rest(self, prompt: str, chat_history: Optional[List[Dict[str, str]]] = None, current_user_msg: str = "") -> str:
+        """
+        Llama a Google Gemini vía HTTP REST directo (sin gRPC legacy) con timeout estricto,
+        historial conversacional nativo multi-turno y fallback automático de modelo.
+        """
+        candidate_models: List[str] = [self.model_name]
+        for fm in self.FALLBACK_MODELS:
+            if fm not in candidate_models:
+                candidate_models.append(fm)
+
+        # Construir turnos nativos de conversación para que Gemini recuerde exactamente
+        # sus preguntas anteriores sin truncar el final de los mensajes
+        contents: List[Dict] = []
+        if chat_history:
+            history_slice = list(chat_history[-10:])
+            # Evitar duplicar el último mensaje del usuario si el frontend ya lo agregó al historial
+            if (
+                history_slice
+                and history_slice[-1].get("role") == "user"
+                and (history_slice[-1].get("content") or "").strip() == (current_user_msg or "").strip()
+            ):
+                history_slice.pop()
+
+            for msg in history_slice:
+                text = (msg.get("content") or "").strip()
+                if not text:
+                    continue
+                role = "user" if msg.get("role") == "user" else "model"
+                # Mantener los últimos 2500 caracteres (priorizando el final donde van las preguntas)
+                if len(text) > 2500:
+                    text = "... " + text[-2500:]
+                # Combinar mensajes consecutivos del mismo rol (requisito de la API Gemini)
+                if contents and contents[-1]["role"] == role:
+                    contents[-1]["parts"][0]["text"] += "\n\n" + text
+                else:
+                    contents.append({"role": role, "parts": [{"text": text}]})
+
+        # El último turno siempre es el mensaje actual con el contexto actualizado de topología/hallazgos
+        if contents and contents[-1]["role"] == "user":
+            contents[-1]["parts"][0]["text"] += "\n\n" + prompt
+        else:
+            contents.append({"role": "user", "parts": [{"text": prompt}]})
+
+        payload_bytes = json.dumps(
+            {
+                "system_instruction": {"parts": [{"text": SYSTEM_SOCRATIC_TUTOR_PROMPT}]},
+                "contents": contents,
+                "generationConfig": {
+                    "temperature": 0.4,
+                    "maxOutputTokens": 1800,
+                },
+            }
+        ).encode("utf-8")
+
+        last_error: Optional[Exception] = None
+        for model in candidate_models:
+            url = (
+                f"https://generativelanguage.googleapis.com/v1beta/models/"
+                f"{model}:generateContent?key={self.api_key}"
+            )
+            req = urllib.request.Request(
+                url,
+                data=payload_bytes,
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=self.REQUEST_TIMEOUT_SECONDS) as resp:
+                    data = json.loads(resp.read().decode("utf-8"))
+                candidates = data.get("candidates") or []
+                if not candidates:
+                    raise RuntimeError(f"Respuesta vacía del modelo '{model}'.")
+                parts = candidates[0].get("content", {}).get("parts") or []
+                text = "".join(p.get("text", "") for p in parts).strip()
+                if text:
+                    self.model_name = model
+                    return text
+            except urllib.error.HTTPError as exc:
+                err_body = exc.read().decode("utf-8", errors="replace")[:200]
+                print(f"[AITutorService] Modelo '{model}' devolvió HTTP {exc.code}: {err_body}")
+                last_error = exc
+            except Exception as exc:
+                print(f"[AITutorService] Modelo '{model}' falló: {exc}")
+                last_error = exc
+
+        raise RuntimeError(f"Todos los modelos Gemini fallaron. Último error: {last_error}")
 
     def generate_response(
         self,
@@ -48,7 +130,7 @@ class AITutorService:
         if not self.has_gemini:
             return self._generate_heuristic_response(request, selected_finding, report, hint_level)
 
-        # Usar Gemini con contexto enriquecido
+        # Usar Gemini REST con contexto enriquecido
         try:
             topo_summary = self._summarize_topology(topology)
             findings_summary = self._summarize_findings(report, selected_finding)
@@ -57,10 +139,12 @@ class AITutorService:
                 topology_summary=topo_summary,
                 findings_summary=findings_summary,
                 hint_level=hint_level,
-                chat_history=request.chat_history
             )
-            response = self.model.generate_content(prompt)
-            reply_text = response.text
+            reply_text = self._call_gemini_rest(
+                prompt,
+                chat_history=request.chat_history,
+                current_user_msg=request.user_message,
+            )
 
             highlight_devs = [selected_finding.device_id] if selected_finding else [f.device_id for f in report.findings[:2]]
             highlight_ifs = [selected_finding.interface_name] if selected_finding and selected_finding.interface_name else []

@@ -160,7 +160,15 @@ export class TutorChat {
     // 2. Escapar HTML del texto general
     let html = this.escapeHtml(normalized);
 
-    // 3. Formato Markdown inline
+    // 3. Formato Markdown (encabezados, separadores, listas e inline)
+    // Líneas horizontales (---)
+    html = html.replace(/^---+\s*$/gm, '<hr style="border:none;border-top:1px solid var(--border-default);margin:8px 0;">');
+    // Encabezados (###, ##, #)
+    html = html.replace(/^###\s+(.+)$/gm, '<div style="font-weight:700;margin:8px 0 4px;color:var(--brand-primary);">$1</div>');
+    html = html.replace(/^##\s+(.+)$/gm, '<div style="font-weight:700;font-size:0.95rem;margin:8px 0 4px;color:var(--brand-primary);">$1</div>');
+    html = html.replace(/^#\s+(.+)$/gm, '<div style="font-weight:700;font-size:1rem;margin:8px 0 4px;color:var(--brand-primary);">$1</div>');
+    // Viñetas (* o -)
+    html = html.replace(/^[\*\-]\s+(.+)$/gm, '• $1');
     // Código en línea
     html = html.replace(/`([^`]+)`/g, '<code>$1</code>');
     // Negrita

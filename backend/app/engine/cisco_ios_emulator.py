@@ -243,13 +243,17 @@ class CiscoIOSEmulator:
                     target_if.ip_address = None
                     target_if.subnet_mask = None
                     changed = True
-                elif cmd_lower == "switchport mode trunk":
+                elif cmd_lower in ("switchport mode trunk", "sw mode trunk", "sw mo trunk"):
                     target_if.switchport_mode = SwitchportMode.TRUNK
                     changed = True
-                elif cmd_lower == "switchport mode access":
+                elif cmd_lower in ("switchport mode access", "sw mode access", "sw mo access"):
                     target_if.switchport_mode = SwitchportMode.ACCESS
                     changed = True
-                elif cmd_lower.startswith("switchport access vlan ") and len(parts) >= 4:
+                elif (
+                    cmd_lower.startswith("switchport access vlan ")
+                    or cmd_lower.startswith("sw access vlan ")
+                    or cmd_lower.startswith("sw acc vlan ")
+                ) and len(parts) >= 4:
                     try:
                         vid = int(parts[3])
                         if not (1 <= vid <= 4094):
@@ -259,7 +263,10 @@ class CiscoIOSEmulator:
                         changed = True
                     except ValueError:
                         output = "% Invalid VLAN ID (debe estar entre 1 y 4094)."
-                elif cmd_lower.startswith("switchport trunk native vlan ") and len(parts) >= 5:
+                elif (
+                    cmd_lower.startswith("switchport trunk native vlan ")
+                    or cmd_lower.startswith("sw trunk native vlan ")
+                ) and len(parts) >= 5:
                     try:
                         vid = int(parts[4])
                         if not (1 <= vid <= 4094):
@@ -268,7 +275,10 @@ class CiscoIOSEmulator:
                         changed = True
                     except ValueError:
                         output = "% Invalid Native VLAN ID."
-                elif cmd_lower.startswith("switchport trunk allowed vlan ") and len(parts) >= 5:
+                elif (
+                    cmd_lower.startswith("switchport trunk allowed vlan ")
+                    or cmd_lower.startswith("sw trunk allowed vlan ")
+                ) and len(parts) >= 5:
                     spec = cmd.split(maxsplit=4)[4].strip()
                     if spec.lower() == "all":
                         target_if.trunk_allowed_vlans = None
@@ -301,7 +311,10 @@ class CiscoIOSEmulator:
                             changed = True
                         else:
                             output = "% Invalid VLAN list. Ejemplo: switchport trunk allowed vlan 10,20,30"
-                elif cmd_lower.startswith("encapsulation dot1q ") and len(parts) >= 3:
+                elif (
+                    cmd_lower.startswith("encapsulation dot1q ")
+                    or cmd_lower.startswith("encap dot1q ")
+                ) and len(parts) >= 3:
                     try:
                         vid = int(parts[2])
                         if not (1 <= vid <= 4094):
