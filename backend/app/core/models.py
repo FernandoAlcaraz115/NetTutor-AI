@@ -106,5 +106,6 @@ class TutorChatResponse(BaseModel):
     tutor_reply: str
     hint_level_provided: int
     recommended_next_action: Optional[str] = None
+    notice: Optional[str] = None # Aviso si Gemini falló y se respondió en modo offline
     highlight_devices: Optional[List[str]] = Field(default_factory=list)
     highlight_interfaces: Optional[List[str]] = Field(default_factory=list)

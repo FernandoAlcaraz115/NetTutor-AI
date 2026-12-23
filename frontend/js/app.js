@@ -1,6 +1,6 @@
 import { ApiClient } from './api.js';
 import { TopologyViewer } from './topology_viewer.js';
-import { TutorChat } from './tutor_chat.js';
+import { TutorChat } from './tutor_chat.js?v=3.4';
 import { DiagnosticsPanel } from './diagnostics_panel.js';
 
 class NetTutorApp {

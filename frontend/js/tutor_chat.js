@@ -14,6 +14,7 @@ export class TutorChat {
     this.currentHintLevel = 1;
     this.selectedFinding = null;
     this.chatHistory = [];
+    this.lastNotice = null;
 
     this.initEvents();
   }
@@ -78,6 +79,11 @@ export class TutorChat {
       );
 
       this.removeMessage(loadingId);
+      // Avisar una sola vez mientras el motivo no cambie
+      if (response.notice && response.notice !== this.lastNotice) {
+        this.addSystemMessage(this.escapeHtml(response.notice));
+      }
+      this.lastNotice = response.notice || null;
       this.addTutorMessage(response.tutor_reply);
 
       // Resaltar equipos sugeridos en la topología

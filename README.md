@@ -76,6 +76,8 @@ cp .env.example .env
 * Si agregas tu `GEMINI_API_KEY`, NetTutor utilizará el modelo de lenguaje de Google para conversar fluidamente y contextualizar las explicaciones.
 * Si **no** agregas clave de API, NetTutor funciona en **modo offline/heurístico**, entregando todas las pistas socráticas y diagnósticos técnicos con las reglas preprogramadas.
 
+* Si Gemini falla, el chat explica el motivo y responde en modo offline.
+
 ### 4. Iniciar la Aplicación Web
 ```bash
 python backend/run.py
@@ -85,6 +87,12 @@ Abre tu navegador en:
 
 Documentación interactiva de la API:
 👉 **http://localhost:8000/docs**
+
+### 5. Ejecutar las pruebas
+```bash
+pip install pytest
+python -m pytest backend/tests
+```
 
 ---
 

@@ -10,6 +10,10 @@ from app.core.models import (
 from app.tutor.prompt_templates import SYSTEM_SOCRATIC_TUTOR_PROMPT, build_tutor_user_prompt
 
 
+class GeminiError(RuntimeError):
+    """Fallo al consultar Gemini, con un mensaje apto para mostrar al estudiante."""
+
+
 class AITutorService:
     # Timeout estricto por intento REST para evitar que el chat se quede colgado
     REQUEST_TIMEOUT_SECONDS = 18
@@ -102,14 +106,22 @@ class AITutorService:
                     self.model_name = model
                     return text
             except urllib.error.HTTPError as exc:
-                err_body = exc.read().decode("utf-8", errors="replace")[:200]
-                print(f"[AITutorService] Modelo '{model}' devolvió HTTP {exc.code}: {err_body}")
+                err_body = exc.read().decode("utf-8", errors="replace")
+                print(f"[AITutorService] Modelo '{model}' devolvió HTTP {exc.code}: {err_body[:200]}")
                 last_error = exc
+                if exc.code in (401, 403) or "api key" in err_body.lower():
+                    # Con una clave rechazada, los demás modelos fallarían igual
+                    raise GeminiError("Gemini rechazó la clave: revisa GEMINI_API_KEY en .env.") from exc
             except Exception as exc:
                 print(f"[AITutorService] Modelo '{model}' falló: {exc}")
                 last_error = exc
 
-        raise RuntimeError(f"Todos los modelos Gemini fallaron. Último error: {last_error}")
+        code = getattr(last_error, "code", None)
+        if code == 429:
+            raise GeminiError("Se alcanzó el límite de uso de Gemini.") from last_error
+        if code == 404:
+            raise GeminiError("El modelo de Gemini no está disponible: revisa GEMINI_MODEL en .env.") from last_error
+        raise GeminiError("No se pudo obtener respuesta de Gemini.") from last_error
 
     def generate_response(
         self,
@@ -158,7 +170,10 @@ class AITutorService:
             )
         except Exception as e:
             print(f"[AITutorService] Error al llamar a Gemini: {e}")
-            return self._generate_heuristic_response(request, selected_finding, report, hint_level)
+            offline = self._generate_heuristic_response(request, selected_finding, report, hint_level)
+            reason = str(e) if isinstance(e, GeminiError) else "No se pudo obtener respuesta de Gemini."
+            offline.notice = f"{reason} Respondiendo en modo offline."
+            return offline
 
     def _generate_heuristic_response(
         self,
