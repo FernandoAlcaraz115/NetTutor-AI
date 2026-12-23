@@ -30,6 +30,7 @@ class Interface(BaseModel):
     trunk_allowed_vlans: Optional[List[int]] = None
     native_vlan: Optional[int] = 1
     encapsulation_dot1q: Optional[int] = None # Subinterface VLAN tag (e.g. Fa0/0.10 -> 10)
+    dot1q_native: bool = False # 'encapsulation dot1Q <vlan> native'
     duplex: Optional[str] = "auto"
     speed: Optional[str] = "auto"
 

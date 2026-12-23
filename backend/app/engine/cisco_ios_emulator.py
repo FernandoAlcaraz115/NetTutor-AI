@@ -320,6 +320,7 @@ class CiscoIOSEmulator:
                         if not (1 <= vid <= 4094):
                             raise ValueError()
                         target_if.encapsulation_dot1q = vid
+                        target_if.dot1q_native = cmd_lower.endswith(" native")
                         changed = True
                     except ValueError:
                         output = "% Invalid dot1Q VLAN ID."
@@ -397,7 +398,7 @@ class CiscoIOSEmulator:
         for i in device.interfaces:
             lines.append(f"interface {i.name}")
             if i.encapsulation_dot1q:
-                lines.append(f" encapsulation dot1Q {i.encapsulation_dot1q}")
+                lines.append(f" encapsulation dot1Q {i.encapsulation_dot1q}{' native' if i.dot1q_native else ''}")
             if i.ip_address and i.subnet_mask:
                 lines.append(f" ip address {i.ip_address} {i.subnet_mask}")
             if i.switchport_mode == SwitchportMode.TRUNK:

@@ -1,25 +1,26 @@
 """
-Motor de Simulación de Conectividad (Ping & Traceroute) para NetTutorIA.
-Evalúa el recorrido salto a salto entre dos dispositivos considerando:
-  - Capa 1: Estado físico/administrativo de interfaces y enlaces.
-  - Capa 2: Enlaces Access, VLANs coincidentes, Trunks 802.1Q, Native VLAN y Allowed VLANs.
-  - Capa 3: Subredes locales, Default Gateways (origen y destino), Router-on-a-stick y Subinterfaces.
+Motor de Simulación de Conectividad (Ping) para NetTutorIA.
+
+Reproduce el reenvío real de un paquete en lugar de asumir que el camino de cables funciona:
+  - Capa 3: cada equipo decide el siguiente salto con sus redes conectadas, rutas estáticas
+    (prefijo más largo) o Default Gateway.
+  - Capa 2: la trama se inunda por los switches respetando VLAN de acceso, troncales 802.1Q,
+    VLAN nativa y VLANs permitidas.
+  - Capa 1: cables e interfaces apagadas.
+El ping solo es exitoso si el Echo Request llega Y el Echo Reply logra regresar.
+
+No se simulan: enrutamiento dinámico (OSPF/EIGRP/RIP), ACLs, NAT ni STP.
 """
 
 import ipaddress
 import re
 from collections import deque
-from typing import Dict, List, Optional, Tuple
+from dataclasses import dataclass, field
+from typing import Dict, List, NamedTuple, Optional, Tuple, Union
+
 from pydantic import BaseModel
-from app.core.models import (
-    Topology,
-    Device,
-    DeviceType,
-    Interface,
-    Link,
-    SwitchportMode,
-    InterfaceStatus,
-)
+
+from app.core.models import Device, DeviceType, Interface, InterfaceStatus, Link, SwitchportMode, Topology
 
 
 class SimulationHop(BaseModel):
@@ -29,7 +30,7 @@ class SimulationHop(BaseModel):
     device_type: str
     in_interface: Optional[str] = None
     out_interface: Optional[str] = None
-    status: str  # "forwarded", "dropped", "reached"
+    status: str # "forwarded", "dropped", "reached"
     message: str
 
 
@@ -42,826 +43,425 @@ class PingSimulationResult(BaseModel):
     hops: List[SimulationHop]
     failure_reason: Optional[str] = None
     failure_layer: Optional[str] = None
-    path_links: List[str] = []  # IDs de los enlaces recorridos para animación
+    path_links: List[str] = [] # IDs de los enlaces recorridos para animación
 
 
-def _canonical_if_name(name: str) -> str:
-    """Normaliza nombres de interfaces Cisco (Fa0/1 <-> FastEthernet0/1, Gi0/1 <-> GigabitEthernet0/1)."""
-    n = (name or "").strip().lower().replace(" ", "")
-    n = re.sub(r"^fastethernet", "fa", n)
-    n = re.sub(r"^gigabitethernet", "gi", n)
-    n = re.sub(r"^tengigabitethernet", "te", n)
-    n = re.sub(r"^ethernet", "eth", n)
-    n = re.sub(r"^serial", "se", n)
-    n = re.sub(r"^loopback", "lo", n)
-    return n
+class _Arrival(NamedTuple):
+    """Llegada de una trama a un equipo a través de un enlace."""
+    device: Device
+    port: str
+    link_id: str
 
 
-def _find_interface(device: Device, port_name: str) -> Optional[Interface]:
-    target = _canonical_if_name(port_name)
-    for iface in device.interfaces:
-        if iface.name == port_name or _canonical_if_name(iface.name) == target:
-            return iface
-    return None
+@dataclass
+class _Failure:
+    layer: str
+    reason: str
+    device: Device
+    interface: Optional[str] = None
+    link_id: Optional[str] = None
+    path: List[_Arrival] = field(default_factory=list)
+
+
+class _Route(NamedTuple):
+    interface: Interface
+    next_hop: ipaddress.IPv4Address
+    any_router: bool # Ruta por interfaz de salida: responde cualquier router (proxy ARP)
+
+
+class _Port(NamedTuple):
+    """Extremo local de un enlace, junto con el equipo y puerto del otro lado."""
+    name: str
+    link: Link
+    peer: Device
+    peer_port: str
+
+
+_IF_PREFIXES = (
+    ("gi", "gigabitethernet"), ("fa", "fastethernet"), ("te", "tengigabitethernet"),
+    ("lo", "loopback"), ("se", "serial"), ("s", "serial"), ("vl", "vlan"), ("e", "ethernet"),
+)
+_DYNAMIC_ROUTING_RE = re.compile(r"^\s*router\s+(ospf|eigrp|rip|bgp)\b", re.IGNORECASE | re.MULTILINE)
+_IP_ROUTING_RE = re.compile(r"^\s*ip routing\s*$", re.IGNORECASE | re.MULTILINE)
+
+
+def _norm(name: str) -> str:
+    """Normaliza nombres de interfaz: 'Fa0/1', 'fa 0/1' y 'FastEthernet0/1' son equivalentes."""
+    match = re.match(r"([a-z\-]+)(.*)", name.lower().replace(" ", ""))
+    if not match:
+        return name.lower()
+    letters, rest = match.groups()
+    for short, full in _IF_PREFIXES:
+        if letters.startswith(short) and full.startswith(letters):
+            return full + rest
+    return letters + rest
+
+
+def _base(name: str) -> str:
+    return _norm(name).split(".")[0]
+
+
+class _Network:
+    """Vista de la topología con las operaciones de reenvío de Capa 2 y Capa 3."""
+
+    def __init__(self, topology: Topology):
+        self.devices = {d.id: d for d in topology.devices}
+        self.ports: Dict[str, List[_Port]] = {d.id: [] for d in topology.devices}
+        for link in topology.links:
+            a, b = self.devices.get(link.source_device), self.devices.get(link.target_device)
+            if a and b:
+                self.ports[a.id].append(_Port(link.source_interface, link, b, link.target_interface))
+                self.ports[b.id].append(_Port(link.target_interface, link, a, link.source_interface))
+
+    # ---------- Consultas sobre equipos e interfaces ----------
+
+    @staticmethod
+    def is_host(dev: Device) -> bool:
+        return dev.type in (DeviceType.PC, DeviceType.SERVER)
+
+    @staticmethod
+    def is_router(dev: Device) -> bool:
+        """Router, o switch multicapa con 'ip routing' habilitado."""
+        return dev.type == DeviceType.ROUTER or (
+            dev.type == DeviceType.SWITCH and bool(_IP_ROUTING_RE.search(dev.raw_config or ""))
+        )
+
+    @staticmethod
+    def find_interface(dev: Device, name: str) -> Optional[Interface]:
+        return next((i for i in dev.interfaces if _norm(i.name) == _norm(name)), None)
+
+    def is_up(self, dev: Device, iface: Interface) -> bool:
+        parent = self.find_interface(dev, _base(iface.name)) if "." in iface.name else None
+        return iface.status == InterfaceStatus.UP and (parent is None or parent.status == InterfaceStatus.UP)
+
+    def port_is_up(self, dev: Device, port: str) -> bool:
+        iface = self.find_interface(dev, port)
+        return iface is None or self.is_up(dev, iface)
+
+    def is_switchport(self, dev: Device, port: str) -> bool:
+        if dev.type != DeviceType.SWITCH:
+            return False
+        iface = self.find_interface(dev, port)
+        return iface is None or not iface.ip_address # Con IP es un puerto enrutado ('no switchport')
+
+    @staticmethod
+    def addresses(dev: Device) -> List[Tuple[Interface, ipaddress.IPv4Interface]]:
+        result = []
+        for iface in dev.interfaces:
+            if iface.ip_address and iface.subnet_mask:
+                try:
+                    result.append((iface, ipaddress.IPv4Interface(f"{iface.ip_address}/{iface.subnet_mask}")))
+                except ValueError:
+                    pass
+        return result
+
+    def trunk_settings(self, dev: Device, port: _Port) -> Tuple[bool, int, Optional[List[int]], int]:
+        """(es_troncal, vlan_nativa, vlans_permitidas, vlan_de_acceso) del puerto de un switch."""
+        iface = self.find_interface(dev, port.name) or Interface(name=port.name)
+        trunk = iface.switchport_mode == SwitchportMode.TRUNK
+        if iface.switchport_mode in (SwitchportMode.NONE, SwitchportMode.DYNAMIC) and port.peer.type == DeviceType.SWITCH:
+            # DTP: un puerto sin modo explícito forma troncal si el switch vecino está en trunk
+            peer_if = self.find_interface(port.peer, port.peer_port)
+            trunk = peer_if is not None and peer_if.switchport_mode == SwitchportMode.TRUNK
+        return trunk, iface.native_vlan or 1, iface.trunk_allowed_vlans, iface.access_vlan or 1
+
+    # ---------- Capa 3 ----------
+
+    def route(self, dev: Device, dst: ipaddress.IPv4Address) -> Union[_Route, _Failure]:
+        configured = self.addresses(dev)
+        connected = [(i, a) for i, a in configured if self.is_up(dev, i)]
+        if configured and not connected:
+            name = configured[0][0].name
+            return _Failure("L1", f"La interfaz {name} de {dev.name} está apagada.", dev, name)
+
+        if self.is_router(dev):
+            found = self._lookup(dev, dst, connected)
+            if found:
+                return found
+            dynamic = _DYNAMIC_ROUTING_RE.search(dev.raw_config or "")
+            if dynamic:
+                return _Failure(
+                    "L3",
+                    f"Resultado no concluyente: {dev.name} usa {dynamic.group(1).upper()} y el simulador aún no "
+                    f"calcula rutas dinámicas hacia {dst}. Compruébalo en Packet Tracer.",
+                    dev,
+                )
+            return _Failure("L3", f"{dev.name} no tiene ninguna ruta hacia {dst}.", dev)
+
+        for iface, addr in connected:
+            if dst in addr.network:
+                return _Route(iface, dst, False)
+
+        if not dev.default_gateway:
+            return _Failure("L3", f"{dev.name} no tiene Default Gateway y {dst} está fuera de su subred.", dev)
+        try:
+            gateway = ipaddress.IPv4Address(dev.default_gateway)
+        except ValueError:
+            return _Failure("L3", f"El Default Gateway '{dev.default_gateway}' de {dev.name} no es una IP válida.", dev)
+        for iface, addr in connected:
+            if gateway in addr.network:
+                return _Route(iface, gateway, False)
+        return _Failure("L3", f"El Default Gateway {gateway} de {dev.name} está fuera de su propia subred.", dev)
+
+    def _lookup(self, dev: Device, dst: ipaddress.IPv4Address, connected, depth: int = 0) -> Optional[_Route]:
+        """Ruta de prefijo más largo. Las estáticas con siguiente salto inalcanzable no se instalan."""
+        options = [(addr.network.prefixlen, 0, iface, None) for iface, addr in connected if dst in addr.network]
+        for static in dev.static_routes or []:
+            try:
+                net = ipaddress.IPv4Network(f"{static.get('network')}/{static.get('mask')}", strict=False)
+            except ValueError:
+                continue
+            # Un siguiente salto no se resuelve a través de la ruta por defecto
+            if dst in net and not (depth and net.prefixlen == 0):
+                options.append((net.prefixlen, 1, None, static.get("next_hop") or ""))
+
+        for _, _, iface, next_hop in sorted(options, key=lambda o: (-o[0], o[1])):
+            if iface:
+                return _Route(iface, dst, False)
+            try:
+                hop_ip = ipaddress.IPv4Address(next_hop)
+            except ValueError:
+                exit_if = self.find_interface(dev, next_hop)
+                if exit_if and self.is_up(dev, exit_if):
+                    return _Route(exit_if, dst, True)
+                continue
+            if any(addr.ip == hop_ip for _, addr in connected) or depth >= 4:
+                continue
+            resolved = self._lookup(dev, hop_ip, connected, depth + 1)
+            if resolved:
+                return resolved
+        return None
+
+    # ---------- Capa 2 ----------
+
+    def deliver(self, dev: Device, route: _Route) -> Union[List[_Arrival], _Failure]:
+        """Lleva la trama desde `dev` hasta el equipo que posee la IP del siguiente salto."""
+        target = route.next_hop
+        drops: List[_Failure] = []
+        queue: deque = deque()
+        visited = set()
+
+        def answers(peer: Device, iface: Interface) -> bool:
+            if not self.is_up(peer, iface):
+                return False
+            if route.any_router and self.is_router(peer):
+                return True
+            return any(i is iface and a.ip == target for i, a in self.addresses(peer))
+
+        def enter_switch(switch: Device, vlan: int, in_link: Optional[str], path: List[_Arrival]):
+            if (switch.id, vlan) not in visited:
+                visited.add((switch.id, vlan))
+                queue.append((switch, vlan, in_link, path))
+
+        def send(origin: Device, port: _Port, tag: Optional[int], path: List[_Arrival]) -> Optional[List[_Arrival]]:
+            """Transmite por un cable. Devuelve el camino si el otro extremo es el destino."""
+            peer, link_id = port.peer, port.link.id
+            arrived = path + [_Arrival(peer, port.peer_port, link_id)]
+
+            def drop(layer: str, reason: str, at: Device, iface: str, trail: List[_Arrival]):
+                drops.append(_Failure(layer, reason, at, iface, link_id, trail))
+
+            if not self.port_is_up(origin, port.name):
+                return drop("L1", f"La interfaz {port.name} de {origin.name} está apagada.", origin, port.name, path)
+            if not self.port_is_up(peer, port.peer_port):
+                return drop("L1", f"La interfaz {port.peer_port} de {peer.name} está apagada.", peer, port.peer_port, path)
+            if port.link.status == "down":
+                return drop("L1", f"El cable entre {origin.name} y {peer.name} no está operativo.", origin, port.name, path)
+
+            if self.is_switchport(peer, port.peer_port):
+                back = _Port(port.peer_port, port.link, origin, port.name)
+                trunk, native, allowed, access = self.trunk_settings(peer, back)
+                if not trunk and tag is not None:
+                    return drop(
+                        "L2", f"{peer.name}:{port.peer_port} está en modo acceso y descarta tramas etiquetadas "
+                        f"(VLAN {tag}); se requiere un puerto troncal.", peer, port.peer_port, arrived)
+                vlan = (tag if tag is not None else native) if trunk else access
+                if trunk and allowed is not None and vlan not in allowed:
+                    return drop(
+                        "L2", f"El troncal {peer.name}:{port.peer_port} no permite la VLAN {vlan}.",
+                        peer, port.peer_port, arrived)
+                enter_switch(peer, vlan, link_id, arrived)
+                return None
+
+            if self.is_host(peer):
+                if tag is not None:
+                    return drop("L2", f"{peer.name} recibió una trama etiquetada (VLAN {tag}) y la descartó.",
+                                peer, port.peer_port, arrived)
+                listening = peer.interfaces
+            else:
+                listening = [
+                    i for i in peer.interfaces
+                    if _base(i.name) == _norm(port.peer_port) and (
+                        (tag is None and ("." not in i.name or i.dot1q_native))
+                        or (tag is not None and "." in i.name and i.encapsulation_dot1q == tag and not i.dot1q_native)
+                    )
+                ]
+                if tag is not None and not listening:
+                    return drop("L2", f"{peer.name} no tiene una subinterfaz 802.1Q para la VLAN {tag} en {port.peer_port}.",
+                                peer, port.peer_port, arrived)
+            if any(answers(peer, i) for i in listening):
+                return arrived
+            return drop("L3", f"{peer.name} recibió la trama por {port.peer_port}, pero ahí no atiende la IP {target}.",
+                        peer, port.peer_port, arrived)
+
+        # Salida desde el equipo de origen
+        out = route.interface
+        if dev.type == DeviceType.SWITCH and _norm(out.name).startswith("vlan"):
+            enter_switch(dev, int(re.sub(r"\D", "", out.name) or 1), None, [])
+        else:
+            tag = None
+            if "." in out.name:
+                if out.encapsulation_dot1q is None:
+                    return _Failure("L2", f"La subinterfaz {out.name} de {dev.name} no tiene 'encapsulation dot1Q'.", dev, out.name)
+                tag = None if out.dot1q_native else out.encapsulation_dot1q
+            ports = [p for p in self.ports[dev.id] if _norm(p.name) == _base(out.name)]
+            if not ports and self.is_host(dev):
+                ports = self.ports[dev.id]
+            if not ports:
+                return _Failure("L1", f"La interfaz {out.name} de {dev.name} no tiene ningún cable conectado.", dev, out.name)
+            for port in ports:
+                path = send(dev, port, tag, [])
+                if path:
+                    return path
+
+        # Inundación por los switches
+        while queue:
+            switch, vlan, in_link, path = queue.popleft()
+            for iface in switch.interfaces:
+                if _norm(iface.name) == f"vlan{vlan}" and switch is not dev and answers(switch, iface):
+                    return path
+            for port in self.ports[switch.id]:
+                if port.link.id == in_link or not self.is_switchport(switch, port.name):
+                    continue
+                trunk, native, allowed, access = self.trunk_settings(switch, port)
+                reason = None
+                if trunk and allowed is not None and vlan not in allowed:
+                    reason = f"El troncal {switch.name}:{port.name} no permite la VLAN {vlan}."
+                elif not trunk and access != vlan:
+                    reason = (f"Aislamiento de VLAN: el tráfico viaja en la VLAN {vlan}, pero {switch.name}:{port.name} "
+                              f"es un puerto de acceso de la VLAN {access}.")
+                if reason:
+                    drops.append(_Failure("L2", reason, switch, port.name, port.link.id, path))
+                    continue
+                found = send(switch, port, vlan if trunk and vlan != native else None, path)
+                if found:
+                    return found
+
+        return self._explain(dev, out, target, drops)
+
+    def _explain(self, dev: Device, out: Interface, target: ipaddress.IPv4Address, drops: List[_Failure]) -> _Failure:
+        """Elige, de todos los descartes, el que ocurrió en el camino físico hacia el destino."""
+        owners = {d.id for d in self.devices.values() if d is not dev and any(a.ip == target for _, a in self.addresses(d))}
+        if not owners:
+            return _Failure("L3", f"Ningún equipo de la topología tiene la IP {target}; {dev.name} no obtiene respuesta ARP.", dev, out.name)
+
+        queue, seen = deque([(dev, [])]), {dev.id}
+        while queue:
+            current, links = queue.popleft()
+            if current.id in owners:
+                for link_id in links:
+                    match = next((d for d in drops if d.link_id == link_id), None)
+                    if match:
+                        return match
+                return _Failure("L2", f"Las tramas de {dev.name} no llegan al equipo con la IP {target}: revisa VLANs e interfaces.", dev, out.name)
+            for port in self.ports[current.id]:
+                if port.peer.id not in seen:
+                    seen.add(port.peer.id)
+                    queue.append((port.peer, links + [port.link.id]))
+        return _Failure("L1", f"No hay una ruta de cables entre {dev.name} y el equipo con la IP {target}.", dev, out.name)
+
+    # ---------- Extremo a extremo ----------
+
+    def forward(self, src: Device, dst: ipaddress.IPv4Address) -> Tuple[List[_Arrival], Optional[_Failure]]:
+        """Reenvía un paquete salto a salto. Devuelve lo recorrido y la falla, si la hubo."""
+        travelled: List[_Arrival] = []
+        dev, visited = src, set()
+        while True:
+            owned = next((i for i, a in self.addresses(dev) if a.ip == dst), None)
+            if owned:
+                if self.is_up(dev, owned):
+                    return travelled, None
+                return travelled, _Failure("L1", f"La interfaz {owned.name} de {dev.name} ({dst}) está apagada.", dev, owned.name)
+            if dev is not src and not self.is_router(dev):
+                return travelled, _Failure("L3", f"{dev.name} recibió el paquete, pero no es un equipo que enrute.", dev)
+            if dev.id in visited:
+                return travelled, _Failure("L3", f"Bucle de enrutamiento: el paquete hacia {dst} volvió a {dev.name}.", dev)
+            visited.add(dev.id)
+
+            route = self.route(dev, dst)
+            if isinstance(route, _Failure):
+                return travelled, route
+            result = self.deliver(dev, route)
+            if isinstance(result, _Failure):
+                return travelled + result.path, result
+            travelled += result
+            dev = result[-1].device
 
 
 class NetworkSimulator:
 
     @classmethod
-    def simulate_ping(cls, topology: Topology, source_id: str, target_id: str) -> PingSimulationResult:
-        device_map = {d.id: d for d in topology.devices}
-        src_dev = device_map.get(source_id)
-        tgt_dev = device_map.get(target_id)
-
-        if not src_dev or not tgt_dev:
+    def simulate_ping(
+        cls, topology: Topology, source_id: str, target_id: str, target_address: Optional[str] = None
+    ) -> PingSimulationResult:
+        """`target_address` elige una IP concreta del destino; por defecto se usa la primera."""
+        net = _Network(topology)
+        src, tgt = net.devices.get(source_id), net.devices.get(target_id)
+        if not src or not tgt:
             return PingSimulationResult(
-                success=False,
-                source_device=source_id,
-                target_device=target_id,
-                source_ip="",
-                target_ip="",
-                hops=[],
-                failure_reason="Dispositivo de origen o destino no encontrado en la topología.",
-                failure_layer="L1",
+                success=False, source_device=source_id, target_device=target_id, source_ip="", target_ip="", hops=[],
+                failure_reason="Dispositivo de origen o destino no encontrado en la topología.", failure_layer="L1",
             )
 
-        if src_dev.id == tgt_dev.id:
-            src_ip, _ = cls._get_device_ip_mask(src_dev)
+        src_addrs, tgt_addrs = net.addresses(src), net.addresses(tgt)
+        src_ip = src_addrs[0][1].ip if src_addrs else None
+        tgt_ip = next((a.ip for _, a in tgt_addrs if str(a.ip) == target_address), tgt_addrs[0][1].ip if tgt_addrs else None)
+        hops: List[SimulationHop] = []
+        path_links: List[str] = []
+
+        def add_hop(dev: Device, status: str, message: str, in_if: Optional[str] = None, out_if: Optional[str] = None):
+            hops.append(SimulationHop(
+                step=len(hops) + 1, device_id=dev.id, device_name=dev.name, device_type=dev.type.value,
+                in_interface=in_if, out_interface=out_if, status=status, message=message,
+            ))
+
+        def result(reason: Optional[str] = None, layer: Optional[str] = None) -> PingSimulationResult:
             return PingSimulationResult(
-                success=True,
-                source_device=src_dev.name,
-                target_device=tgt_dev.name,
-                source_ip=src_ip or "127.0.0.1",
-                target_ip=src_ip or "127.0.0.1",
-                hops=[
-                    SimulationHop(
-                        step=1,
-                        device_id=src_dev.id,
-                        device_name=src_dev.name,
-                        device_type=src_dev.type.value,
-                        status="reached",
-                        message=f"Loopback local exitoso en {src_dev.name} ({src_ip or '127.0.0.1'}).",
-                    )
-                ],
-                path_links=[],
+                success=reason is None, source_device=src.name, target_device=tgt.name,
+                source_ip=str(src_ip or ""), target_ip=str(tgt_ip or ""), hops=hops, path_links=path_links,
+                failure_reason=reason, failure_layer=layer,
             )
 
-        src_ip, src_mask = cls._get_device_ip_mask(src_dev)
-        tgt_ip, tgt_mask = cls._get_device_ip_mask(tgt_dev)
+        for dev, ip in ((src, src_ip), (tgt, tgt_ip)):
+            if ip is None:
+                return result(f"{dev.name} no tiene dirección IP configurada.", "L3")
 
-        if not src_ip:
-            return PingSimulationResult(
-                success=False,
-                source_device=src_dev.name,
-                target_device=tgt_dev.name,
-                source_ip="",
-                target_ip=tgt_ip or "",
-                hops=[],
-                failure_reason=f"{src_dev.name} no tiene dirección IP configurada.",
-                failure_layer="L3",
-            )
+        if src is tgt:
+            add_hop(src, "reached", f"Loopback local exitoso en {src.name} ({tgt_ip}).")
+            return result()
 
-        if not tgt_ip:
-            return PingSimulationResult(
-                success=False,
-                source_device=src_dev.name,
-                target_device=tgt_dev.name,
-                source_ip=src_ip,
-                target_ip="",
-                hops=[],
-                failure_reason=f"{tgt_dev.name} no tiene dirección IP configurada.",
-                failure_layer="L3",
-            )
+        # Un equipo con varias IPs origina el ping con la de su interfaz de salida
+        first_route = net.route(src, tgt_ip)
+        out_if = None
+        if isinstance(first_route, _Route):
+            out_if = first_route.interface.name
+            src_ip = next((a.ip for i, a in src_addrs if i is first_route.interface), src_ip)
 
-        hops: List[SimulationHop] = [
-            SimulationHop(
-                step=1,
-                device_id=src_dev.id,
-                device_name=src_dev.name,
-                device_type=src_dev.type.value,
-                in_interface=None,
-                out_interface=cls._get_first_up_interface(src_dev),
-                status="forwarded",
-                message=f"Generando paquete ICMP Echo Request desde {src_dev.name} ({src_ip}) hacia {tgt_ip}.",
-            )
-        ]
+        add_hop(src, "forwarded", f"Generando ICMP Echo Request desde {src.name} ({src_ip}) hacia {tgt_ip}.", out_if=out_if)
 
-        # Verificar si origen y destino están en la misma subred
-        same_subnet = False
-        net_src = None
-        net_tgt = None
-        try:
-            net_src = ipaddress.IPv4Network(f"{src_ip}/{src_mask}", strict=False)
-            net_tgt = ipaddress.IPv4Network(f"{tgt_ip}/{tgt_mask}", strict=False)
-            same_subnet = (net_src == net_tgt)
-        except Exception:
-            pass
+        for origin, destination, label in ((src, tgt_ip, "Echo Request"), (tgt, src_ip, "Echo Reply")):
+            travelled, failure = net.forward(origin, destination)
+            is_reply = origin is tgt
+            if not is_reply or failure:
+                if is_reply:
+                    add_hop(tgt, "forwarded", f"{tgt.name} recibió el Echo Request y envía el Echo Reply hacia {src_ip}.")
+                for step in travelled:
+                    add_hop(step.device, "forwarded", f"{label} recibido en {step.device.name} por {step.port}.", in_if=step.port)
+                    path_links.append(step.link_id)
+            if failure:
+                reason = f"El ping llega a {tgt.name}, pero la respuesta no regresa. {failure.reason}" if is_reply else failure.reason
+                add_hop(failure.device, "dropped", f"Falla Capa {failure.layer[1]}: {failure.reason}", out_if=failure.interface)
+                return result(reason, failure.layer)
 
-        # Si están en diferente subred, validar Default Gateway del origen y buscar ruta vía Router
-        if not same_subnet:
-            if src_dev.type in (DeviceType.PC, DeviceType.SERVER):
-                if not src_dev.default_gateway:
-                    hops.append(
-                        SimulationHop(
-                            step=len(hops) + 1,
-                            device_id=src_dev.id,
-                            device_name=src_dev.name,
-                            device_type=src_dev.type.value,
-                            status="dropped",
-                            message=f"Falla Capa 3: {src_dev.name} necesita enviar a otra subred ({tgt_ip}) pero no tiene Default Gateway configurado.",
-                        )
-                    )
-                    return PingSimulationResult(
-                        success=False,
-                        source_device=src_dev.name,
-                        target_device=tgt_dev.name,
-                        source_ip=src_ip,
-                        target_ip=tgt_ip,
-                        hops=hops,
-                        failure_reason=f"Default Gateway ausente en {src_dev.name}.",
-                        failure_layer="L3",
-                    )
-
-                # Validar que el gateway pertenezca a la subred local del origen
-                if net_src is not None:
-                    try:
-                        if ipaddress.IPv4Address(src_dev.default_gateway) not in net_src:
-                            hops.append(
-                                SimulationHop(
-                                    step=len(hops) + 1,
-                                    device_id=src_dev.id,
-                                    device_name=src_dev.name,
-                                    device_type=src_dev.type.value,
-                                    status="dropped",
-                                    message=(
-                                        f"Falla Capa 3: El Default Gateway de {src_dev.name} ({src_dev.default_gateway}) "
-                                        f"está fuera de su subred local ({net_src})."
-                                    ),
-                                )
-                            )
-                            return PingSimulationResult(
-                                success=False,
-                                source_device=src_dev.name,
-                                target_device=tgt_dev.name,
-                                source_ip=src_ip,
-                                target_ip=tgt_ip,
-                                hops=hops,
-                                failure_reason=f"Default Gateway de {src_dev.name} fuera de subred.",
-                                failure_layer="L3",
-                            )
-                    except ValueError:
-                        pass
-
-            # Localizar router que atiende el gateway del origen (o cualquier router alcanzable)
-            gateway_router = cls._find_router_for_ip(topology, src_dev.default_gateway) if src_dev.default_gateway else None
-            if not gateway_router:
-                routers = [d for d in topology.devices if d.type == DeviceType.ROUTER]
-                gateway_router = routers[0] if routers else None
-
-            if not gateway_router:
-                hops.append(
-                    SimulationHop(
-                        step=len(hops) + 1,
-                        device_id=src_dev.id,
-                        device_name=src_dev.name,
-                        device_type=src_dev.type.value,
-                        status="dropped",
-                        message=(
-                            f"Falla Capa 3: {src_dev.name} ({src_ip}) y {tgt_dev.name} ({tgt_ip}) están en subredes distintas, "
-                            f"pero no existe ningún Router en la topología para enrutar el tráfico."
-                        ),
-                    )
-                )
-                return PingSimulationResult(
-                    success=False,
-                    source_device=src_dev.name,
-                    target_device=tgt_dev.name,
-                    source_ip=src_ip,
-                    target_ip=tgt_ip,
-                    hops=hops,
-                    failure_reason="Subredes diferentes sin equipo de Capa 3 (Router).",
-                    failure_layer="L3",
-                )
-
-            # Construir ruta en dos tramos: origen -> router (L2) y router -> destino (L2/L3)
-            seg1 = cls._bfs_path(topology, src_dev.id, gateway_router.id)
-            if not seg1:
-                hops.append(
-                    SimulationHop(
-                        step=len(hops) + 1,
-                        device_id=src_dev.id,
-                        device_name=src_dev.name,
-                        device_type=src_dev.type.value,
-                        status="dropped",
-                        message=f"Falla Capa 1: No existe camino físico desde {src_dev.name} hasta el router {gateway_router.name}.",
-                    )
-                )
-                return PingSimulationResult(
-                    success=False,
-                    source_device=src_dev.name,
-                    target_device=tgt_dev.name,
-                    source_ip=src_ip,
-                    target_ip=tgt_ip,
-                    hops=hops,
-                    failure_reason=f"Sin enlace físico hacia el router {gateway_router.name}.",
-                    failure_layer="L1",
-                )
-
-            seg2 = cls._bfs_path(topology, gateway_router.id, tgt_dev.id)
-            if not seg2:
-                hops.append(
-                    SimulationHop(
-                        step=len(hops) + 1,
-                        device_id=gateway_router.id,
-                        device_name=gateway_router.name,
-                        device_type=gateway_router.type.value,
-                        status="dropped",
-                        message=f"Falla Capa 1: El router {gateway_router.name} no tiene ruta física hacia {tgt_dev.name}.",
-                    )
-                )
-                return PingSimulationResult(
-                    success=False,
-                    source_device=src_dev.name,
-                    target_device=tgt_dev.name,
-                    source_ip=src_ip,
-                    target_ip=tgt_ip,
-                    hops=hops,
-                    failure_reason=f"Sin enlace físico desde {gateway_router.name} hacia {tgt_dev.name}.",
-                    failure_layer="L1",
-                )
-
-            path_links: List[str] = []
-
-            # Evaluar Tramo 1: Origen -> Router
-            ok1, err_reason, err_layer, src_vlan = cls._evaluate_segment(
-                device_map=device_map,
-                path_devices=seg1[0],
-                path_links_objs=seg1[1],
-                hops=hops,
-                path_links_ids=path_links,
-                is_final_segment=False,
-                target_ip=None,
-            )
-            if not ok1:
-                return PingSimulationResult(
-                    success=False,
-                    source_device=src_dev.name,
-                    target_device=tgt_dev.name,
-                    source_ip=src_ip,
-                    target_ip=tgt_ip,
-                    hops=hops,
-                    path_links=path_links,
-                    failure_reason=err_reason,
-                    failure_layer=err_layer,
-                )
-
-            # Verificar que el router efectivamente tenga la IP del gateway del origen
-            if src_dev.type in (DeviceType.PC, DeviceType.SERVER) and src_dev.default_gateway:
-                router_has_gw = any(i.ip_address == src_dev.default_gateway for i in gateway_router.interfaces)
-                if not router_has_gw:
-                    hops.append(
-                        SimulationHop(
-                            step=len(hops) + 1,
-                            device_id=gateway_router.id,
-                            device_name=gateway_router.name,
-                            device_type=gateway_router.type.value,
-                            status="dropped",
-                            message=(
-                                f"Falla Capa 3: El paquete llegó a {gateway_router.name}, pero ninguna interfaz/subinterfaz "
-                                f"tiene configurada la IP de gateway {src_dev.default_gateway}."
-                            ),
-                        )
-                    )
-                    return PingSimulationResult(
-                        success=False,
-                        source_device=src_dev.name,
-                        target_device=tgt_dev.name,
-                        source_ip=src_ip,
-                        target_ip=tgt_ip,
-                        hops=hops,
-                        path_links=path_links,
-                        failure_reason=f"Gateway {src_dev.default_gateway} no configurado en {gateway_router.name}.",
-                        failure_layer="L3",
-                    )
-
-            # Evaluar Tramo 2: Router -> Destino
-            ok2, err_reason, err_layer, _ = cls._evaluate_segment(
-                device_map=device_map,
-                path_devices=seg2[0],
-                path_links_objs=seg2[1],
-                hops=hops,
-                path_links_ids=path_links,
-                is_final_segment=True,
-                target_ip=tgt_ip,
-            )
-            if not ok2:
-                return PingSimulationResult(
-                    success=False,
-                    source_device=src_dev.name,
-                    target_device=tgt_dev.name,
-                    source_ip=src_ip,
-                    target_ip=tgt_ip,
-                    hops=hops,
-                    path_links=path_links,
-                    failure_reason=err_reason,
-                    failure_layer=err_layer,
-                )
-
-            # Verificar Default Gateway del destino para el Echo Reply
-            if tgt_dev.type in (DeviceType.PC, DeviceType.SERVER):
-                if not tgt_dev.default_gateway:
-                    hops.append(
-                        SimulationHop(
-                            step=len(hops) + 1,
-                            device_id=tgt_dev.id,
-                            device_name=tgt_dev.name,
-                            device_type=tgt_dev.type.value,
-                            status="dropped",
-                            message=(
-                                f"Falla Capa 3 (Echo Reply): El paquete llegó a {tgt_dev.name}, pero no puede responder "
-                                f"a otra subred porque no tiene Default Gateway configurado."
-                            ),
-                        )
-                    )
-                    return PingSimulationResult(
-                        success=False,
-                        source_device=src_dev.name,
-                        target_device=tgt_dev.name,
-                        source_ip=src_ip,
-                        target_ip=tgt_ip,
-                        hops=hops,
-                        path_links=path_links,
-                        failure_reason=f"Default Gateway ausente en {tgt_dev.name} (falla el retorno ICMP).",
-                        failure_layer="L3",
-                    )
-                if net_tgt is not None:
-                    try:
-                        if ipaddress.IPv4Address(tgt_dev.default_gateway) not in net_tgt:
-                            hops.append(
-                                SimulationHop(
-                                    step=len(hops) + 1,
-                                    device_id=tgt_dev.id,
-                                    device_name=tgt_dev.name,
-                                    device_type=tgt_dev.type.value,
-                                    status="dropped",
-                                    message=(
-                                        f"Falla Capa 3 (Echo Reply): El Default Gateway de {tgt_dev.name} "
-                                        f"({tgt_dev.default_gateway}) está fuera de su subred ({net_tgt})."
-                                    ),
-                                )
-                            )
-                            return PingSimulationResult(
-                                success=False,
-                                source_device=src_dev.name,
-                                target_device=tgt_dev.name,
-                                source_ip=src_ip,
-                                target_ip=tgt_ip,
-                                hops=hops,
-                                path_links=path_links,
-                                failure_reason=f"Default Gateway de {tgt_dev.name} fuera de subred.",
-                                failure_layer="L3",
-                            )
-                    except ValueError:
-                        pass
-
-            hops.append(
-                SimulationHop(
-                    step=len(hops) + 1,
-                    device_id=tgt_dev.id,
-                    device_name=tgt_dev.name,
-                    device_type=tgt_dev.type.value,
-                    status="reached",
-                    message=f"¡Éxito! Paquete ICMP Echo Reply recibido satisfactoriamente desde {tgt_dev.name} ({tgt_ip}) vía {gateway_router.name}.",
-                )
-            )
-            return PingSimulationResult(
-                success=True,
-                source_device=src_dev.name,
-                target_device=tgt_dev.name,
-                source_ip=src_ip,
-                target_ip=tgt_ip,
-                hops=hops,
-                path_links=path_links,
-            )
-
-        # Caso misma subred: BFS directo (Capa 1 y Capa 2)
-        direct_path = cls._bfs_path(topology, src_dev.id, tgt_dev.id)
-        if not direct_path:
-            hops.append(
-                SimulationHop(
-                    step=len(hops) + 1,
-                    device_id=src_dev.id,
-                    device_name=src_dev.name,
-                    device_type=src_dev.type.value,
-                    status="dropped",
-                    message=f"No existe ninguna ruta física de cables entre {src_dev.name} y {tgt_dev.name}.",
-                )
-            )
-            return PingSimulationResult(
-                success=False,
-                source_device=src_dev.name,
-                target_device=tgt_dev.name,
-                source_ip=src_ip,
-                target_ip=tgt_ip,
-                hops=hops,
-                failure_reason="Aislamiento físico: No hay enlace entre los extremos.",
-                failure_layer="L1",
-            )
-
-        path_links = []
-        ok, err_reason, err_layer, _ = cls._evaluate_segment(
-            device_map=device_map,
-            path_devices=direct_path[0],
-            path_links_objs=direct_path[1],
-            hops=hops,
-            path_links_ids=path_links,
-            is_final_segment=True,
-            target_ip=tgt_ip,
-        )
-        if not ok:
-            return PingSimulationResult(
-                success=False,
-                source_device=src_dev.name,
-                target_device=tgt_dev.name,
-                source_ip=src_ip,
-                target_ip=tgt_ip,
-                hops=hops,
-                path_links=path_links,
-                failure_reason=err_reason,
-                failure_layer=err_layer,
-            )
-
-        hops.append(
-            SimulationHop(
-                step=len(hops) + 1,
-                device_id=tgt_dev.id,
-                device_name=tgt_dev.name,
-                device_type=tgt_dev.type.value,
-                status="reached",
-                message=f"¡Éxito! Paquete ICMP Echo Reply recibido satisfactoriamente desde {tgt_dev.name} ({tgt_ip}).",
-            )
-        )
-        return PingSimulationResult(
-            success=True,
-            source_device=src_dev.name,
-            target_device=tgt_dev.name,
-            source_ip=src_ip,
-            target_ip=tgt_ip,
-            hops=hops,
-            path_links=path_links,
-        )
-
-    @classmethod
-    def _evaluate_segment(
-        cls,
-        device_map: Dict[str, Device],
-        path_devices: List[str],
-        path_links_objs: List[Link],
-        hops: List[SimulationHop],
-        path_links_ids: List[str],
-        is_final_segment: bool,
-        target_ip: Optional[str],
-    ) -> Tuple[bool, Optional[str], Optional[str], Optional[int]]:
-        """
-        Evalúa un segmento L1/L2 salto a salto.
-        Retorna: (ok, failure_reason, failure_layer, active_vlan)
-        """
-        current_vlan: Optional[int] = None
-
-        for i, link in enumerate(path_links_objs):
-            d_curr = device_map[path_devices[i]]
-            d_next = device_map[path_devices[i + 1]]
-            path_links_ids.append(link.id)
-
-            curr_port = link.source_interface if link.source_device == d_curr.id else link.target_interface
-            next_port = link.target_interface if link.source_device == d_curr.id else link.source_interface
-
-            curr_if = _find_interface(d_curr, curr_port)
-            next_if = _find_interface(d_next, next_port)
-
-            # 1. Capa 1: Estado de enlace e interfaces
-            if link.status == "down":
-                hops.append(
-                    SimulationHop(
-                        step=len(hops) + 1,
-                        device_id=d_curr.id,
-                        device_name=d_curr.name,
-                        device_type=d_curr.type.value,
-                        out_interface=curr_port,
-                        status="dropped",
-                        message=f"Falla Capa 1: El enlace físico entre {d_curr.name} ({curr_port}) y {d_next.name} ({next_port}) está caído.",
-                    )
-                )
-                return False, f"Enlace físico caído entre {d_curr.name} y {d_next.name}.", "L1", current_vlan
-
-            if curr_if and curr_if.status == InterfaceStatus.ADMIN_DOWN:
-                hops.append(
-                    SimulationHop(
-                        step=len(hops) + 1,
-                        device_id=d_curr.id,
-                        device_name=d_curr.name,
-                        device_type=d_curr.type.value,
-                        out_interface=curr_port,
-                        status="dropped",
-                        message=f"Falla Capa 1: La interfaz {curr_port} en {d_curr.name} está apagada ('administratively down').",
-                    )
-                )
-                return False, f"Puerto {curr_port} en {d_curr.name} apagado.", "L1", current_vlan
-
-            if next_if and next_if.status == InterfaceStatus.ADMIN_DOWN:
-                hops.append(
-                    SimulationHop(
-                        step=len(hops) + 1,
-                        device_id=d_next.id,
-                        device_name=d_next.name,
-                        device_type=d_next.type.value,
-                        in_interface=next_port,
-                        status="dropped",
-                        message=f"Falla Capa 1: La interfaz de entrada {next_port} en {d_next.name} está apagada ('administratively down').",
-                    )
-                )
-                return False, f"Puerto {next_port} en {d_next.name} apagado.", "L1", current_vlan
-
-            # 2. Capa 2: Host -> Switch (asigna la VLAN de entrada del puerto access)
-            if d_curr.type in (DeviceType.PC, DeviceType.SERVER) and d_next.type == DeviceType.SWITCH:
-                if next_if and next_if.switchport_mode == SwitchportMode.ACCESS:
-                    current_vlan = next_if.access_vlan or 1
-                else:
-                    current_vlan = 1
-
-            # Switch -> Host (el puerto de salida debe pertenecer a la misma VLAN del tráfico)
-            elif d_curr.type == DeviceType.SWITCH and d_next.type in (DeviceType.PC, DeviceType.SERVER):
-                port_vlan = (curr_if.access_vlan or 1) if (curr_if and curr_if.switchport_mode == SwitchportMode.ACCESS) else 1
-                if current_vlan is not None and port_vlan != current_vlan:
-                    hops.append(
-                        SimulationHop(
-                            step=len(hops) + 1,
-                            device_id=d_curr.id,
-                            device_name=d_curr.name,
-                            device_type=d_curr.type.value,
-                            out_interface=curr_port,
-                            status="dropped",
-                            message=(
-                                f"Falla Capa 2: Aislamiento de VLAN en {d_curr.name}. El tráfico pertenece a la VLAN {current_vlan}, "
-                                f"pero el puerto {curr_port} hacia {d_next.name} está en VLAN {port_vlan}."
-                            ),
-                        )
-                    )
-                    return False, f"Aislamiento de VLAN (VLAN {current_vlan} vs VLAN {port_vlan}).", "L2", current_vlan
-
-            # Switch <-> Switch (Verificar Trunk, Native VLAN y Allowed VLANs)
-            elif d_curr.type == DeviceType.SWITCH and d_next.type == DeviceType.SWITCH:
-                if curr_if and next_if:
-                    if (curr_if.switchport_mode == SwitchportMode.TRUNK) != (next_if.switchport_mode == SwitchportMode.TRUNK):
-                        hops.append(
-                            SimulationHop(
-                                step=len(hops) + 1,
-                                device_id=d_curr.id,
-                                device_name=d_curr.name,
-                                device_type=d_curr.type.value,
-                                out_interface=curr_port,
-                                status="dropped",
-                                message=(
-                                    f"Falla Capa 2: Desajuste de modo Trunk/Access entre {d_curr.name} ({curr_port}: {curr_if.switchport_mode.value}) "
-                                    f"y {d_next.name} ({next_port}: {next_if.switchport_mode.value})."
-                                ),
-                            )
-                        )
-                        return False, f"Desajuste Trunk/Access entre {d_curr.name} y {d_next.name}.", "L2", current_vlan
-
-                    if curr_if.switchport_mode == SwitchportMode.TRUNK and next_if.switchport_mode == SwitchportMode.TRUNK:
-                        nat1 = curr_if.native_vlan or 1
-                        nat2 = next_if.native_vlan or 1
-                        if nat1 != nat2:
-                            hops.append(
-                                SimulationHop(
-                                    step=len(hops) + 1,
-                                    device_id=d_curr.id,
-                                    device_name=d_curr.name,
-                                    device_type=d_curr.type.value,
-                                    out_interface=curr_port,
-                                    status="dropped",
-                                    message=f"Falla Capa 2: Native VLAN Mismatch entre {d_curr.name} (VLAN {nat1}) y {d_next.name} (VLAN {nat2}).",
-                                )
-                            )
-                            return False, f"Native VLAN Mismatch entre {d_curr.name} y {d_next.name}.", "L2", current_vlan
-
-                        if current_vlan is not None:
-                            if curr_if.trunk_allowed_vlans is not None and current_vlan not in curr_if.trunk_allowed_vlans:
-                                hops.append(
-                                    SimulationHop(
-                                        step=len(hops) + 1,
-                                        device_id=d_curr.id,
-                                        device_name=d_curr.name,
-                                        device_type=d_curr.type.value,
-                                        out_interface=curr_port,
-                                        status="dropped",
-                                        message=f"Falla Capa 2: El troncal {curr_port} en {d_curr.name} bloquea la VLAN {current_vlan} (allowed: {curr_if.trunk_allowed_vlans}).",
-                                    )
-                                )
-                                return False, f"VLAN {current_vlan} bloqueada en troncal {d_curr.name}:{curr_port}.", "L2", current_vlan
-                            if next_if.trunk_allowed_vlans is not None and current_vlan not in next_if.trunk_allowed_vlans:
-                                hops.append(
-                                    SimulationHop(
-                                        step=len(hops) + 1,
-                                        device_id=d_next.id,
-                                        device_name=d_next.name,
-                                        device_type=d_next.type.value,
-                                        in_interface=next_port,
-                                        status="dropped",
-                                        message=f"Falla Capa 2: El troncal {next_port} en {d_next.name} bloquea la VLAN {current_vlan} (allowed: {next_if.trunk_allowed_vlans}).",
-                                    )
-                                )
-                                return False, f"VLAN {current_vlan} bloqueada en troncal {d_next.name}:{next_port}.", "L2", current_vlan
-                    elif curr_if.switchport_mode == SwitchportMode.ACCESS and next_if.switchport_mode == SwitchportMode.ACCESS:
-                        v1 = curr_if.access_vlan or 1
-                        v2 = next_if.access_vlan or 1
-                        if current_vlan is not None and (v1 != current_vlan or v2 != current_vlan):
-                            hops.append(
-                                SimulationHop(
-                                    step=len(hops) + 1,
-                                    device_id=d_curr.id,
-                                    device_name=d_curr.name,
-                                    device_type=d_curr.type.value,
-                                    out_interface=curr_port,
-                                    status="dropped",
-                                    message=f"Falla Capa 2: El enlace entre {d_curr.name} y {d_next.name} no es troncal y no transporta la VLAN {current_vlan}.",
-                                )
-                            )
-                            return False, f"Enlace entre {d_curr.name} y {d_next.name} requiere modo trunk.", "L2", current_vlan
-
-            # Switch -> Router (Router-on-a-stick o puerto dedicado)
-            elif d_curr.type == DeviceType.SWITCH and d_next.type == DeviceType.ROUTER:
-                base_r_if = _canonical_if_name(next_port.split(".")[0])
-                subifs = [
-                    iface for iface in d_next.interfaces
-                    if _canonical_if_name(iface.name).startswith(base_r_if + ".") and iface.encapsulation_dot1q is not None
-                ]
-                if subifs:
-                    if not curr_if or curr_if.switchport_mode != SwitchportMode.TRUNK:
-                        hops.append(
-                            SimulationHop(
-                                step=len(hops) + 1,
-                                device_id=d_curr.id,
-                                device_name=d_curr.name,
-                                device_type=d_curr.type.value,
-                                out_interface=curr_port,
-                                status="dropped",
-                                message=(
-                                    f"Falla Capa 2: El puerto {curr_port} de {d_curr.name} hacia el Router {d_next.name} "
-                                    f"no está en modo trunk y descarta tramas 802.1Q."
-                                ),
-                            )
-                        )
-                        return False, f"Puerto troncal requerido en {d_curr.name}:{curr_port} hacia {d_next.name}.", "L2", current_vlan
-
-                    if current_vlan is not None and curr_if.trunk_allowed_vlans is not None and current_vlan not in curr_if.trunk_allowed_vlans:
-                        hops.append(
-                            SimulationHop(
-                                step=len(hops) + 1,
-                                device_id=d_curr.id,
-                                device_name=d_curr.name,
-                                device_type=d_curr.type.value,
-                                out_interface=curr_port,
-                                status="dropped",
-                                message=f"Falla Capa 2: El troncal {curr_port} en {d_curr.name} no permite la VLAN {current_vlan}.",
-                            )
-                        )
-                        return False, f"VLAN {current_vlan} bloqueada en {d_curr.name}:{curr_port}.", "L2", current_vlan
-
-                    # Verificar que el router tenga subinterfaz para current_vlan
-                    if current_vlan is not None:
-                        matching_sub = next((s for s in subifs if s.encapsulation_dot1q == current_vlan), None)
-                        if not matching_sub:
-                            hops.append(
-                                SimulationHop(
-                                    step=len(hops) + 1,
-                                    device_id=d_next.id,
-                                    device_name=d_next.name,
-                                    device_type=d_next.type.value,
-                                    in_interface=next_port,
-                                    status="dropped",
-                                    message=f"Falla Capa 3: {d_next.name} no tiene subinterfaz 'encapsulation dot1Q {current_vlan}' en {next_port}.",
-                                )
-                            )
-                            return False, f"Falta subinterfaz dot1Q {current_vlan} en {d_next.name}.", "L3", current_vlan
-
-            # Router -> Switch (al salir del router hacia la VLAN destino)
-            elif d_curr.type == DeviceType.ROUTER and d_next.type == DeviceType.SWITCH:
-                base_r_if = _canonical_if_name(curr_port.split(".")[0])
-                subifs = [
-                    iface for iface in d_curr.interfaces
-                    if _canonical_if_name(iface.name).startswith(base_r_if + ".") and iface.encapsulation_dot1q is not None
-                ]
-                if subifs:
-                    if not next_if or next_if.switchport_mode != SwitchportMode.TRUNK:
-                        hops.append(
-                            SimulationHop(
-                                step=len(hops) + 1,
-                                device_id=d_next.id,
-                                device_name=d_next.name,
-                                device_type=d_next.type.value,
-                                in_interface=next_port,
-                                status="dropped",
-                                message=(
-                                    f"Falla Capa 2: El puerto {next_port} de {d_next.name} conectado a {d_curr.name} "
-                                    f"debe ser troncal (trunk) para recibir tramas 802.1Q."
-                                ),
-                            )
-                        )
-                        return False, f"Puerto troncal requerido en {d_next.name}:{next_port}.", "L2", current_vlan
-
-                    # Determinar VLAN de salida según la subinterfaz cuya subred contiene target_ip
-                    if target_ip:
-                        out_sub = None
-                        try:
-                            tgt_addr = ipaddress.IPv4Address(target_ip)
-                            for s in subifs:
-                                if s.ip_address and s.subnet_mask:
-                                    sub_net = ipaddress.IPv4Network(f"{s.ip_address}/{s.subnet_mask}", strict=False)
-                                    if tgt_addr in sub_net:
-                                        out_sub = s
-                                        break
-                        except ValueError:
-                            pass
-                        if out_sub:
-                            current_vlan = out_sub.encapsulation_dot1q
-                            if next_if.trunk_allowed_vlans is not None and current_vlan not in next_if.trunk_allowed_vlans:
-                                hops.append(
-                                    SimulationHop(
-                                        step=len(hops) + 1,
-                                        device_id=d_next.id,
-                                        device_name=d_next.name,
-                                        device_type=d_next.type.value,
-                                        in_interface=next_port,
-                                        status="dropped",
-                                        message=f"Falla Capa 2: El troncal {next_port} en {d_next.name} bloquea la VLAN {current_vlan}.",
-                                    )
-                                )
-                                return False, f"VLAN {current_vlan} bloqueada en {d_next.name}:{next_port}.", "L2", current_vlan
-
-            is_last_hop = is_final_segment and (i == len(path_links_objs) - 1)
-            hops.append(
-                SimulationHop(
-                    step=len(hops) + 1,
-                    device_id=d_next.id,
-                    device_name=d_next.name,
-                    device_type=d_next.type.value,
-                    in_interface=next_port,
-                    out_interface=None,
-                    status="reached" if is_last_hop else "forwarded",
-                    message=(
-                        f"Trama recibida en {d_next.name} por {next_port}"
-                        + (f" (VLAN {current_vlan})." if current_vlan is not None and d_next.type == DeviceType.SWITCH else ".")
-                    ),
-                )
-            )
-
-        return True, None, None, current_vlan
-
-    @staticmethod
-    def _bfs_path(topology: Topology, start_id: str, end_id: str) -> Optional[Tuple[List[str], List[Link]]]:
-        if start_id == end_id:
-            return [start_id], []
-        visited = {start_id}
-        queue = deque([(start_id, [start_id], [])])
-
-        while queue:
-            curr_id, path_d, path_l = queue.popleft()
-            for link in topology.links:
-                neighbor = None
-                if link.source_device == curr_id and link.target_device not in visited:
-                    neighbor = link.target_device
-                elif link.target_device == curr_id and link.source_device not in visited:
-                    neighbor = link.source_device
-
-                if neighbor:
-                    new_d = path_d + [neighbor]
-                    new_l = path_l + [link]
-                    if neighbor == end_id:
-                        return new_d, new_l
-                    visited.add(neighbor)
-                    queue.append((neighbor, new_d, new_l))
-        return None
-
-    @staticmethod
-    def _find_router_for_ip(topology: Topology, ip_str: str) -> Optional[Device]:
-        for dev in topology.devices:
-            if dev.type == DeviceType.ROUTER:
-                if any(i.ip_address == ip_str for i in dev.interfaces):
-                    return dev
-        return None
-
-    @staticmethod
-    def _get_device_ip_mask(dev: Device):
-        for i in dev.interfaces:
-            if i.ip_address and i.subnet_mask and i.ip_address != "unassigned":
-                return i.ip_address, i.subnet_mask
-        return None, None
-
-    @staticmethod
-    def _get_first_up_interface(dev: Device):
-        for i in dev.interfaces:
-            if i.status == InterfaceStatus.UP:
-                return i.name
-        return dev.interfaces[0].name if dev.interfaces else "Fa0"
+        add_hop(tgt, "reached", f"¡Éxito! {src.name} recibió el Echo Reply de {tgt.name} ({tgt_ip}).")
+        return result()

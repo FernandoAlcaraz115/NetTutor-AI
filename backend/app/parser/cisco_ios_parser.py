@@ -75,7 +75,8 @@ class CiscoIOSParser:
                     "access_vlan": None,
                     "trunk_allowed_vlans": None,
                     "native_vlan": 1,
-                    "encapsulation_dot1q": None
+                    "encapsulation_dot1q": None,
+                    "dot1q_native": False
                 }
                 continue
 
@@ -127,9 +128,10 @@ class CiscoIOSParser:
                         current_iface["trunk_allowed_vlans"] = sorted(set(allowed_list))
 
                 # Encapsulation dot1Q (Router subinterface: encapsulation dot1Q 10)
-                dot1q_match = re.search(r"encapsulation\s+dot1q\s+(\d+)", line, re.IGNORECASE)
+                dot1q_match = re.search(r"encapsulation\s+dot1q\s+(\d+)(\s+native)?", line, re.IGNORECASE)
                 if dot1q_match:
                     current_iface["encapsulation_dot1q"] = int(dot1q_match.group(1))
+                    current_iface["dot1q_native"] = bool(dot1q_match.group(2))
 
                 # Delimitador de bloque
                 if line.startswith("!"):
@@ -162,5 +164,6 @@ class CiscoIOSParser:
             access_vlan=data["access_vlan"],
             trunk_allowed_vlans=data["trunk_allowed_vlans"],
             native_vlan=data["native_vlan"],
-            encapsulation_dot1q=data["encapsulation_dot1q"]
+            encapsulation_dot1q=data["encapsulation_dot1q"],
+            dot1q_native=data["dot1q_native"]
         )

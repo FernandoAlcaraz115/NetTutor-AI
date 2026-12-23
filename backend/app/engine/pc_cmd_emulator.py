@@ -138,7 +138,7 @@ class PCCmdEmulator:
                 if not target_dev:
                     output = f"Ping request could not find host '{target_query}'. Verifica la IP o el nombre del equipo."
                 else:
-                    sim = NetworkSimulator.simulate_ping(topology, device.id, target_dev.id)
+                    sim = NetworkSimulator.simulate_ping(topology, device.id, target_dev.id, target_query)
                     if sim.success:
                         output = (
                             f"Pinging {sim.target_ip} ({target_dev.name}) with 32 bytes of data:\n\n"
@@ -170,7 +170,7 @@ class PCCmdEmulator:
                 if not target_dev:
                     output = f"Unable to resolve target system '{target_query}'."
                 else:
-                    sim = NetworkSimulator.simulate_ping(topology, device.id, target_dev.id)
+                    sim = NetworkSimulator.simulate_ping(topology, device.id, target_dev.id, target_query)
                     lines = [f"Tracing route to {target_dev.name} [{sim.target_ip or target_query}]:\n"]
                     for h in sim.hops:
                         marker = "OK" if h.status != "dropped" else "*"
