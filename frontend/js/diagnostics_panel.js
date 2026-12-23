@@ -5,6 +5,12 @@ export class DiagnosticsPanel {
   constructor(containerElement, onAskTutorAboutFinding) {
     this.container = containerElement;
     this.onAskTutor = onAskTutorAboutFinding;
+    this.revealed = new Map(); // finding.id -> nivel de pista ya revelado (0 a 3)
+  }
+
+  // Al cambiar de práctica se vuelven a ocultar todas las pistas
+  reset() {
+    this.revealed.clear();
   }
 
   render(report) {
@@ -62,35 +68,58 @@ export class DiagnosticsPanel {
     report.findings.forEach(finding => {
       const card = document.createElement('div');
       card.className = `finding-card ${finding.severity}`;
-      const locationInfo = `${finding.device_name}${finding.interface_name ? ' : ' + finding.interface_name : ''}`;
-
-      card.innerHTML = `
-        <div class="finding-header">
-          <div class="finding-badges">
-            <span class="finding-pill ${finding.severity}">[${this.escapeHtml(finding.layer)}] ${this.escapeHtml(finding.severity.toUpperCase())}</span>
-            <span class="finding-device-tag">${this.escapeHtml(locationInfo)}</span>
-          </div>
-        </div>
-        <div class="finding-title">${this.escapeHtml(finding.title)}</div>
-        <div class="finding-desc">${this.escapeHtml(finding.description)}</div>
-        <button class="finding-ask-btn" type="button">
-          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-            <circle cx="12" cy="12" r="10"></circle>
-            <path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3"></path>
-            <line x1="12" y1="17" x2="12.01" y2="17"></line>
-          </svg>
-          Consultar pista socrática
-        </button>
-      `;
-
-      card.querySelector('.finding-ask-btn').addEventListener('click', (e) => {
-        e.stopPropagation();
-        if (this.onAskTutor) {
-          this.onAskTutor(finding);
-        }
-      });
-
+      this.renderCard(card, finding);
       this.container.appendChild(card);
+    });
+  }
+
+  // La tarjeta solo muestra lo que el estudiante ya pidió: pista, dónde mirar y solución
+  renderCard(card, finding) {
+    const level = this.revealed.get(finding.id) || 0;
+    const layer = (finding.layer || '').replace(/^L/, '');
+    const location = level >= 2 && finding.interface_name
+      ? `${finding.device_name} : ${finding.interface_name}`
+      : finding.device_name;
+    const title = level >= 3 ? finding.title : `Problema de Capa ${layer} en ${finding.device_name}`;
+
+    const step = (label, text) => `
+      <div class="finding-step">
+        <span class="finding-step-label">${label}</span>
+        <div class="finding-desc">${this.escapeHtml(text)}</div>
+      </div>`;
+
+    card.innerHTML = `
+      <div class="finding-header">
+        <div class="finding-badges">
+          <span class="finding-pill ${finding.severity}">[${this.escapeHtml(finding.layer)}] ${this.escapeHtml(finding.severity.toUpperCase())}</span>
+          <span class="finding-device-tag">${this.escapeHtml(location)}</span>
+        </div>
+      </div>
+      <div class="finding-title">${this.escapeHtml(title)}</div>
+      ${level >= 1 ? step('Pista 1 · Concepto', finding.hint_level1) : ''}
+      ${level >= 2 ? step('Pista 2 · Dónde mirar', finding.hint_level2) : ''}
+      ${level >= 3 ? step('Causa', finding.description) : ''}
+      ${level >= 3 ? `
+        <div class="finding-step">
+          <span class="finding-step-label">Solución</span>
+          <pre class="finding-solution">${this.escapeHtml(finding.technical_solution)}</pre>
+        </div>` : ''}
+      <div class="finding-actions">
+        ${level < 3 ? `<button class="finding-ask-btn finding-reveal-btn" type="button">${['Ver pista 1', 'Ver pista 2', 'Ver solución'][level]}</button>` : ''}
+        <button class="finding-ask-btn finding-tutor-btn" type="button">Preguntar al tutor</button>
+      </div>
+    `;
+
+    const revealBtn = card.querySelector('.finding-reveal-btn');
+    if (revealBtn) {
+      revealBtn.addEventListener('click', () => {
+        this.revealed.set(finding.id, level + 1);
+        this.renderCard(card, finding);
+        (card.querySelector('.finding-reveal-btn') || card.querySelector('.finding-tutor-btn')).focus();
+      });
+    }
+    card.querySelector('.finding-tutor-btn').addEventListener('click', () => {
+      if (this.onAskTutor) this.onAskTutor(finding, Math.max(level, 1));
     });
   }
 

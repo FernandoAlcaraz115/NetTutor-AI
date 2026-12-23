@@ -81,3 +81,45 @@ def test_offline_without_key_has_no_notice(monkeypatch):
     monkeypatch.setattr(settings, "GEMINI_API_KEY", "")
     response = ask(module.AITutorService())
     assert response.notice is None and response.tutor_reply
+
+
+# ---------- Los niveles 1 y 2 no revelan la causa ni la solución ----------
+
+def trunk_finding():
+    lab = get_sample_intervlan_lab()
+    report = rule_engine.analyze(lab)
+    return lab, report, next(f for f in report.findings if f.rule_id == "RULE_L2_TRUNK_REQUIRED_FOR_SUBIFS")
+
+
+def ask_level(service, level):
+    lab, report, finding = trunk_finding()
+    request = TutorChatRequest(user_message="ayuda", hint_level=level, selected_finding_id=finding.id)
+    return service.generate_response(request, lab, report), finding
+
+
+def test_offline_hints_reveal_gradually(monkeypatch):
+    monkeypatch.setattr(settings, "GEMINI_API_KEY", "")
+    service = module.AITutorService()
+    replies = {level: ask_level(service, level)[0].tutor_reply for level in (1, 2, 3)}
+    finding = trunk_finding()[2]
+    assert finding.hint_level1 in replies[1] and finding.interface_name not in replies[1]
+    assert finding.hint_level2 in replies[2]
+    for level in (1, 2):
+        assert finding.title not in replies[level]
+        assert finding.description not in replies[level]
+        assert finding.technical_solution not in replies[level]
+    assert finding.description in replies[3] and finding.technical_solution in replies[3]
+
+
+@pytest.mark.parametrize("level", [1, 2, 3])
+def test_gemini_only_receives_the_hints_of_its_level(gemini, level):
+    service, calls, outcomes = gemini
+    outcomes.append("ok")
+    _, finding = ask_level(service, level)
+    prompt = calls[0][1]["contents"][-1]["parts"][0]["text"]
+    assert f"REGLAS DEL NIVEL {level}" in prompt
+    assert (finding.hint_level2 in prompt) == (level == 2)
+    assert (finding.description in prompt) == (level == 3)
+    assert (finding.technical_solution in prompt) == (level == 3)
+    assert ("access(vlan=" in prompt and "GW=" in prompt) == (level > 1) # la configuración delata la causa
+    assert "S1" in prompt and "R1" in prompt

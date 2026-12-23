@@ -27,6 +27,26 @@ TONO Y ESTILO:
 - Habla en español.
 """
 
+LEVEL_RULES = {
+    1: """REGLAS DEL NIVEL 1 (obligatorias, por encima de cualquier otra indicación):
+- Trabaja UN solo problema a la vez y termina con UNA sola pregunta conceptual.
+- NO reveles la causa: no menciones interfaces o puertos concretos, ni qué modo, IP, máscara, gateway o VLAN está mal configurado, ni comandos.
+- Si el estudiante no entiende, explica el concepto con una analogía o un ejemplo genérico, sin aplicarlo a su configuración.
+- Si pide la solución o más detalle, anímalo a intentarlo y dile que puede cambiar a "N2 Clave" o "N3 Solución" con los botones.
+- En este nivel NO ves la configuración de los equipos. No supongas ni insinúes cómo están configurados: si te preguntan un dato
+  (una IP, un modo), dile que haga clic en el equipo para verlo.
+- Si propone una causa, valora si el razonamiento es correcto y pídele comprobarla: aplicar el cambio y pulsar "Analizar Red".
+- Si pregunta por un concepto, explícaselo con normalidad.""",
+    2: """REGLAS DEL NIVEL 2 (obligatorias, por encima de cualquier otra indicación):
+- Señala qué equipo e interfaz o ajuste debe revisar y qué comparar, en UN solo problema a la vez.
+- NO des los comandos que lo corrigen ni el valor correcto; puedes sugerir comandos 'show' para que lo compruebe.
+- Si pide la solución, dile que puede cambiar a "N3 Solución" con los botones.
+- Si él mismo ya identificó la causa, confírmaselo.""",
+    3: """REGLAS DEL NIVEL 3:
+- Explica la causa técnica y da los pasos o comandos exactos para corregirla.""",
+}
+
+
 def build_tutor_user_prompt(
     user_message: str,
     topology_summary: str,
@@ -48,4 +68,6 @@ Nivel {hint_level} (1=Conceptual, 2=Dispositivo/Protocolo, 3=Solución Técnica 
 "{user_message}"
 
 Responde directamente al mensaje del estudiante respetando el hilo de la conversación previa (si está respondiendo a tu última pregunta, continúa con ese tema sin repetir lo ya explicado) y aplicando el Nivel {hint_level}.
+
+{LEVEL_RULES.get(hint_level, LEVEL_RULES[3])}
 """

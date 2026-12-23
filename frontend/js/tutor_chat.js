@@ -49,7 +49,7 @@ export class TutorChat {
 
   setSelectedFinding(finding) {
     this.selectedFinding = finding;
-    this.addSystemMessage(`Enfocando tutoría en: <strong>${this.escapeHtml(finding.title)}</strong> (${this.escapeHtml(finding.device_name)})`);
+    this.addSystemMessage(`Enfocando tutoría en: <strong>Capa ${this.escapeHtml((finding.layer || '').replace(/^L/, ''))} en ${this.escapeHtml(finding.device_name)}</strong>`);
     this.triggerTutorQuery(`¿Me puedes orientar sobre el problema detectado en ${finding.device_name}?`);
   }
 

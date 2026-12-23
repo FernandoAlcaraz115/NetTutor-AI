@@ -144,8 +144,8 @@ class AITutorService:
 
         # Usar Gemini REST con contexto enriquecido
         try:
-            topo_summary = self._summarize_topology(topology)
-            findings_summary = self._summarize_findings(report, selected_finding)
+            topo_summary = self._summarize_topology(topology, include_config=hint_level > 1)
+            findings_summary = self._summarize_findings(report, selected_finding, hint_level)
             prompt = build_tutor_user_prompt(
                 user_message=request.user_message,
                 topology_summary=topo_summary,
@@ -204,7 +204,7 @@ class AITutorService:
 
         if hint_level == 1:
             reply = (
-                f"⚠️ **Observación en {finding.device_name}**: {finding.title}\n\n"
+                f"⚠️ **Hay un problema de Capa {finding.layer.lstrip('L')} en {finding.device_name}.**\n\n"
                 f"💡 **Pista conceptual (Nivel 1)**:\n{finding.hint_level1}\n\n"
                 f"*¿Te gustaría que te indique qué interfaz o equipo revisar (Pista Nivel 2) o prefieres analizarlo primero?*"
             )
@@ -213,7 +213,6 @@ class AITutorService:
             reply = (
                 f"🔍 **Pista de Componente (Nivel 2)**:\n"
                 f"{finding.hint_level2}\n\n"
-                f"📌 **Detalle del problema:**\n{finding.description}\n\n"
                 f"*Si necesitas la solución detallada y los comandos IOS exactos, solicita el Nivel 3.*"
             )
             action = f"Inspecciona la configuración en {finding.device_name}."
@@ -233,10 +232,14 @@ class AITutorService:
             highlight_interfaces=highlight_ifs
         )
 
-    def _summarize_topology(self, topology: Topology) -> str:
+    def _summarize_topology(self, topology: Topology, include_config: bool = True) -> str:
+        """Sin `include_config` (nivel 1) solo describe equipos y cables, para que Gemini no pueda revelar la causa."""
         dev_blocks = []
         for d in topology.devices:
             header = f"- {d.name} ({d.type.value})"
+            if not include_config:
+                dev_blocks.append(header)
+                continue
             meta = []
             if d.default_gateway:
                 meta.append(f"GW={d.default_gateway}")
@@ -306,9 +309,10 @@ class AITutorService:
 
         links = [
             f"- {l.source_device}:{l.source_interface} <--> {l.target_device}:{l.target_interface} ({l.link_type}, {l.status})"
+            if include_config else f"- {l.source_device} <--> {l.target_device}"
             for l in topology.links
         ]
-        summary = "Dispositivos y configuración actual:\n" + "\n".join(dev_blocks) + "\n\nEnlaces:\n" + "\n".join(links)
+        summary = ("Dispositivos y configuración actual:\n" if include_config else "Dispositivos:\n") + "\n".join(dev_blocks) + "\n\nEnlaces:\n" + "\n".join(links)
 
         if topology.activity_instructions:
             instr_text = "\n\n".join(
@@ -320,8 +324,17 @@ class AITutorService:
                 summary += f"\n\n[INSTRUCCIONES DE LA ACTIVIDAD (.PKA)]\n{instr_text[:5000]}"
         return summary
 
-    def _summarize_findings(self, report: DiagnosticReport, selected: Optional[DiagnosticFinding]) -> str:
+    def _summarize_findings(self, report: DiagnosticReport, selected: Optional[DiagnosticFinding], hint_level: int = 3) -> str:
+        """En los niveles 1 y 2 Gemini solo recibe las pistas de ese nivel, no la causa ni la solución."""
         lines = []
+        if hint_level < 3 and report.findings:
+            findings = [selected] if selected else report.findings[:10]
+            for f in findings:
+                line = f"- Capa {f.layer.lstrip('L')}, {f.device_name}. Pregunta guía: {f.hint_level1}"
+                if hint_level == 2:
+                    line += f" Dónde mirar: {f.hint_level2}"
+                lines.append(line)
+            return "\n".join(lines)
         if selected:
             lines.append(
                 f"HALLAZGO ENFOCADO: [{selected.severity.value.upper()}] {selected.device_name} "

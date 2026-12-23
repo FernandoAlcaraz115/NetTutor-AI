@@ -1,7 +1,7 @@
 import { ApiClient } from './api.js';
 import { TopologyViewer } from './topology_viewer.js';
-import { TutorChat } from './tutor_chat.js?v=3.4';
-import { DiagnosticsPanel } from './diagnostics_panel.js';
+import { TutorChat } from './tutor_chat.js?v=3.5';
+import { DiagnosticsPanel } from './diagnostics_panel.js?v=3.5';
 
 class NetTutorApp {
   constructor() {
@@ -33,7 +33,7 @@ class NetTutorApp {
     
     this.diagnosticsPanel = new DiagnosticsPanel(
       document.getElementById('diagnostics-container'),
-      (finding) => this.askTutorAboutFinding(finding)
+      (finding, level) => this.askTutorAboutFinding(finding, level)
     );
 
     this.tutorChat = new TutorChat(
@@ -336,6 +336,7 @@ class NetTutorApp {
     const cliInput = document.getElementById('cli-input-command');
     if (cliInput) cliInput.value = '';
     this.tutorChat.resetContext();
+    this.diagnosticsPanel.reset();
     const resBox = document.getElementById('ping-results-box');
     if (resBox) {
       resBox.style.display = 'none';
@@ -744,8 +745,9 @@ class NetTutorApp {
     }
   }
 
-  askTutorAboutFinding(finding) {
+  askTutorAboutFinding(finding, level = 1) {
     document.querySelector('[data-tab="tutor"]').click();
+    this.tutorChat.setHintLevel(level);
     this.tutorChat.setSelectedFinding(finding);
     this.topologyViewer.highlightDevices([finding.device_id]);
   }
